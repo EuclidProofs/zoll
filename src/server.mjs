@@ -30,6 +30,7 @@ import { HeliusForensicsClient } from './heliusClient.mjs';
 import {
   buildSolanaEd25519SwapEnvelope,
   checkPassportFreshness,
+  compileSolanaEnvelopeTransaction,
   loadOrCreateAttestationKeypair,
   signAuditReceipt,
   verifyAuditReceipt,
@@ -976,6 +977,8 @@ export function createRequestHandler(ctx) {
             trending: `${origin}/api/trending`,
             verifyReceipt: `${origin}/api/verify-receipt`,
             verifyMemo: `${origin}/api/verify-memo`,
+            executionEnvelope: `${origin}/api/execution-envelope/latest`,
+            simulateEnvelope: `${origin}/api/simulate-envelope`,
             ledger: `${origin}/api/ledger`,
             agentPayload: `${origin}/api/agent-payload/latest`,
           },
@@ -1130,7 +1133,104 @@ export function createRequestHandler(ctx) {
           ctx.attestationKeypair,
           { freshness },
         );
-        sendJson(req, res, 200, { ok: true, freshness, envelope: env });
+        const wantSimulate = parsedUrl.searchParams.get('simulate') === 'true';
+        const wantTamper = parsedUrl.searchParams.get('tamper') === 'true';
+        const feePayerParam = parsedUrl.searchParams.get('feePayer') || undefined;
+        let simulation = null;
+        if (wantSimulate && env.ok && ctx.helius) {
+          const compiled = compileSolanaEnvelopeTransaction(env, ctx.attestationKeypair, {
+            recentBlockhash: curTelemetry?.finalizedBlockhash || env.finalizedBlockhash,
+            feePayer: feePayerParam,
+            tamperPrecompileSig: wantTamper,
+          });
+          if (compiled.ok) {
+            simulation = await ctx.helius.simulateSolanaTransaction(compiled.transactionBase64, {
+              offline: Boolean(ctx.client.config.offline),
+              tamperedPrecompileSig: wantTamper,
+            });
+          }
+        }
+        sendJson(req, res, 200, {
+          ok: true,
+          freshness,
+          envelope: env,
+          ...(simulation ? { simulation } : {}),
+        });
+        return;
+      }
+
+      // 1d. POST /api/simulate-envelope (Dry-run compiled Solana v0 Ed25519SigVerify + Memo tx on mainnet validators)
+      if (method === 'POST' && pathname === '/api/simulate-envelope') {
+        const body = await readJsonBody(req);
+        if (!isPlainObject(body)) {
+          sendJson(req, res, 400, {
+            ok: false,
+            code: 'INVALID_REQUEST',
+            error: 'Request body must be a JSON object',
+          });
+          return;
+        }
+        const reqId =
+          typeof body.auditId === 'string' && body.auditId.trim() ? body.auditId.trim() : 'latest';
+        const stored =
+          reqId === 'latest'
+            ? (() => {
+                const latest = ctx.ledger.getFullLedger().recentAudits?.[0];
+                return latest ? ctx.ledger.getAudit(latest.auditId) : null;
+              })()
+            : ctx.ledger.getAudit(reqId);
+        if (!stored?.receipt) {
+          sendJson(req, res, 404, {
+            ok: false,
+            code: 'AUDIT_NOT_FOUND',
+            error: `Audit "${reqId}" not found`,
+          });
+          return;
+        }
+        const offlineSim = Boolean(body.offline ?? ctx.client.config.offline);
+        const tamperPrecompileSig = Boolean(body.tamperPrecompileSig);
+        const feePayer =
+          typeof body.feePayer === 'string' && body.feePayer.trim()
+            ? body.feePayer.trim()
+            : undefined;
+        const isOfflineReceipt = Boolean(offlineSim || stored.mode === 'fixture');
+        const curTelemetry = ctx.helius
+          ? await ctx.helius.fetchAlpenglowTelemetry({ offline: isOfflineReceipt }).catch(() => null)
+          : null;
+        const freshness = checkPassportFreshness(stored.receipt, curTelemetry?.finalizedSlot ?? null);
+        const env = buildSolanaEd25519SwapEnvelope(
+          stored.receipt,
+          stored.jupiterGuard,
+          ctx.attestationKeypair,
+          { freshness },
+        );
+        if (!env.ok) {
+          sendJson(req, res, 400, { ok: false, error: env.error || 'Unable to build envelope' });
+          return;
+        }
+        const compiled = compileSolanaEnvelopeTransaction(env, ctx.attestationKeypair, {
+          recentBlockhash: curTelemetry?.finalizedBlockhash || env.finalizedBlockhash,
+          feePayer,
+          tamperPrecompileSig,
+        });
+        if (!compiled.ok) {
+          sendJson(req, res, 400, { ok: false, error: compiled.error });
+          return;
+        }
+        const simulation = ctx.helius
+          ? await ctx.helius.simulateSolanaTransaction(compiled.transactionBase64, {
+              offline: offlineSim,
+              tamperedPrecompileSig: tamperPrecompileSig,
+            })
+          : { available: false, simulated: false, passed: false, error: 'Helius RPC client unavailable' };
+
+        sendJson(req, res, 200, {
+          ok: true,
+          auditId: stored.auditId || stored.receipt.auditId,
+          freshness,
+          compiledTransaction: compiled,
+          simulation,
+        });
         return;
       }
 

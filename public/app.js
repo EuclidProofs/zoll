@@ -1445,6 +1445,7 @@ async function openExecutionEnvelopeDossier() {
     const data = await apiJson(`/api/execution-envelope/${encodeURIComponent(audit.auditId)}`);
     const env = data.envelope || {};
     const fr = data.freshness || {};
+    const tx = env.compiledTransaction || {};
     els.drawerContent.innerHTML = `
       <div style="margin-bottom:10px;padding:9px 10px;border:1.5px solid ${fr.fresh ? 'var(--forest)' : 'var(--vermilion)'};background:${fr.fresh ? 'var(--forest-soft)' : 'var(--vermilion-soft)'};">
         <div class="mono" style="font-size:9.5px;font-weight:700;letter-spacing:0.08em;color:${fr.fresh ? 'var(--forest)' : 'var(--vermilion)'};margin-bottom:4px;">
@@ -1453,9 +1454,23 @@ async function openExecutionEnvelopeDossier() {
         <div class="mono" style="font-size:11px;">${escapeHtml(fr.reason || 'Checked')}</div>
       </div>
 
+      <div style="margin-bottom:10px;padding:9px 10px;border:1.5px solid var(--ink);background:var(--surface-sub);">
+        <div class="mono" style="font-size:9.5px;font-weight:700;letter-spacing:0.08em;color:var(--ink);margin-bottom:6px;">
+          LIVE SOLANA MAINNET VALIDATOR PROOF (ZERO-SOL simulateTransaction)
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+          <button data-sim-action="valid" class="btn btn-primary btn-xs mono" type="button">▶ SIMULATE ON MAINNET (0 SOL)</button>
+          <button data-sim-action="tamper" class="btn btn-secondary btn-xs mono" type="button" style="border-color:var(--vermilion);color:var(--vermilion);">⚡ TEST 1-BIT TAMPER ON MAINNET</button>
+        </div>
+        <div data-sim-output class="mono" style="font-size:10.5px;color:var(--ink-muted);">
+          Dry-runs the compiled ${escapeHtml(String(tx.byteLength ?? '—'))}B Solana v0 tx (<code>Ed25519SigVerify</code> + <code>Memo</code>) against real Solana Mainnet validators via Helius RPC.
+        </div>
+      </div>
+
       <div class="proof-kv-list mono" style="margin-bottom:10px;">
         <div class="proof-kv"><span class="proof-k">Ed25519 Precompile Program</span><span class="proof-v">Ed25519SigVerify111111111111111111111111111</span></div>
         <div class="proof-kv"><span class="proof-k">Precompile Signature Verified</span><span class="proof-v" style="color:var(--forest);font-weight:700;">${env.precompileSignatureVerified ? 'TRUE (Ed25519 VALID)' : 'SIGNED'}</span></div>
+        <div class="proof-kv"><span class="proof-k">Compiled Solana v0 Wire Size</span><span class="proof-v">${escapeHtml(String(tx.byteLength ?? '—'))} / ${escapeHtml(String(tx.mtuBytes ?? 1232))} B (${tx.fitsSolanaMtu ? 'FITS MTU' : 'CHECK MTU'})</span></div>
         <div class="proof-kv"><span class="proof-k">Finalized Slot -> Valid Until</span><span class="proof-v">#${escapeHtml(String(env.finalizedSlot ?? '—'))} → #${escapeHtml(String(env.validUntilSlot ?? '—'))}</span></div>
         <div class="proof-kv"><span class="proof-k">Finalized Blockhash</span><span class="proof-v hash">${escapeHtml(env.finalizedBlockhash || '—')}</span></div>
       </div>
@@ -1463,6 +1478,68 @@ async function openExecutionEnvelopeDossier() {
       <div class="proof-k mono">ATOMIC SOLANA INSTRUCTION ENVELOPE (PRECOMPILE + MEMO + JUPITER)</div>
       <pre class="mcp-pre">${escapeHtml(JSON.stringify(env.instructions, null, 2))}</pre>
     `;
+
+    const simValidBtn = els.drawerContent.querySelector('[data-sim-action="valid"]');
+    const simTamperBtn = els.drawerContent.querySelector('[data-sim-action="tamper"]');
+    const simOut = els.drawerContent.querySelector('[data-sim-output]');
+
+    async function runMainnetSimulation(tamper) {
+      if (!simOut) return;
+      if (simValidBtn) simValidBtn.disabled = true;
+      if (simTamperBtn) simTamperBtn.disabled = true;
+      simOut.innerHTML = `<span style="color:var(--cobalt);font-weight:700;">Submitting ${tamper ? '1-bit TAMPERED ' : ''}Solana v0 tx to live mainnet validator via Helius simulateTransaction…</span>`;
+      try {
+        const simRes = await apiJson('/api/simulate-envelope', {
+          method: 'POST',
+          body: JSON.stringify({
+            auditId: audit.auditId,
+            tamperPrecompileSig: tamper,
+          }),
+        });
+        const sim = simRes.simulation || {};
+        const cTx = simRes.compiledTransaction || {};
+        if (!sim.simulated) {
+          simOut.innerHTML = `<div style="margin-top:6px;padding:7px 8px;border:1px solid var(--ochre);background:var(--ochre-soft);color:var(--ochre);">${escapeHtml(sim.reason || sim.error || 'Live simulation unavailable')}</div>`;
+          return;
+        }
+        const ok = Boolean(sim.passed);
+        const expectedTamperReject = tamper && !ok && sim.precompileRejected;
+        const accent = ok || expectedTamperReject ? 'var(--forest)' : 'var(--vermilion)';
+        const bg = ok || expectedTamperReject ? 'var(--forest-soft)' : 'var(--vermilion-soft)';
+        const headline = ok
+          ? `MAINNET VALIDATOR PASS · Ed25519SigVerify + Memo EXECUTED (${Number(sim.unitsConsumed || 0).toLocaleString('en-US')} CU · ${sim.latencyMs}ms)`
+          : expectedTamperReject
+            ? `MAINNET VALIDATOR REJECTED 1-BIT FORGERY · InstructionError[0] BEFORE MEMO RAN (${sim.latencyMs}ms)`
+            : `MAINNET VALIDATOR ERROR · ${JSON.stringify(sim.err)}`;
+        const logsText =
+          Array.isArray(sim.logs) && sim.logs.length
+            ? sim.logs.join('\n')
+            : sim.err
+              ? `Validator Err: ${JSON.stringify(sim.err)}\n(Execution halted at ix[0] Ed25519SigVerify before ix[1] Memo could invoke.)`
+              : '(No runtime logs)';
+        simOut.innerHTML = `
+          <div style="margin-top:6px;padding:8px 9px;border:1.5px solid ${accent};background:${bg};">
+            <div style="font-size:10px;font-weight:700;letter-spacing:0.06em;color:${accent};margin-bottom:5px;">${escapeHtml(headline)}</div>
+            <div style="font-size:10px;color:var(--ink);margin-bottom:6px;">
+              Slot <strong>#${escapeHtml(String(sim.slot ?? '—'))}</strong> ·
+              Wire <strong>${escapeHtml(String(cTx.byteLength ?? '—'))}B</strong> ·
+              Precompile <strong>${sim.ed25519PrecompilePassed ? 'VERIFIED' : 'REJECTED'}</strong> ·
+              Memo <strong>${sim.memoProgramPassed ? 'ANCHORED' : 'HALTED'}</strong> ·
+              RPC SHA-256 <code>${escapeHtml(String(sim.rawSha256 || '').slice(0, 14))}…</code>
+            </div>
+            <pre class="mcp-pre" style="margin:0;max-height:150px;">${escapeHtml(logsText)}</pre>
+          </div>
+        `;
+      } catch (simErr) {
+        simOut.innerHTML = `<div class="inline-alert-error mono" style="margin-top:6px;">Simulation failed: ${escapeHtml(simErr.message)}</div>`;
+      } finally {
+        if (simValidBtn) simValidBtn.disabled = false;
+        if (simTamperBtn) simTamperBtn.disabled = false;
+      }
+    }
+
+    simValidBtn?.addEventListener('click', () => runMainnetSimulation(false));
+    simTamperBtn?.addEventListener('click', () => runMainnetSimulation(true));
   } catch (err) {
     els.drawerContent.innerHTML = `<div class="inline-alert-error mono">Failed to load execution envelope: ${escapeHtml(err.message)}</div>`;
   }

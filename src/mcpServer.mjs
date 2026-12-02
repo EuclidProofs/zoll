@@ -19,6 +19,7 @@ import {
   CLEARING_CERT_SCHEMA,
   buildSolanaEd25519SwapEnvelope,
   checkPassportFreshness,
+  compileSolanaEnvelopeTransaction,
   verifyAuditReceipt,
 } from './attestation.mjs';
 import { computeAmmSlippageBps, computeMaxSafeClipUsd } from './riskEngine.mjs';
@@ -318,7 +319,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'build_verified_swap_envelope',
     description:
-      'Construct a ready-to-bundle Solana Execution Envelope for a signed Zoll Clearing Certificate: (1) native Solana Ed25519SigVerify precompile instruction bytes attesting to verdict/cap/slot-TTL, (2) Solana Memo program receipt anchor, and (3) guarded Jupiter swap spec—plus live Alpenglow slot-TTL freshness verification.',
+      'Construct a ready-to-bundle Solana Execution Envelope for a signed Zoll Clearing Certificate: (1) native Solana Ed25519SigVerify precompile instruction bytes attesting to verdict/cap/slot-TTL, (2) Solana Memo program receipt anchor, (3) guarded Jupiter swap spec, and (4) compiled Solana v0 transaction—with live Alpenglow slot-TTL freshness verification and optional zero-SOL live Solana Mainnet simulateTransaction validator proof.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -326,6 +327,22 @@ export const MCP_TOOLS = Object.freeze([
           type: 'string',
           description: 'Stored auditId (or "latest") for which to build the Ed25519 Solana execution envelope.',
           default: 'latest',
+        },
+        simulateOnMainnet: {
+          type: 'boolean',
+          description:
+            'When true, dry-runs the compiled Solana v0 transaction (Ed25519SigVerify + Memo) against live Solana Mainnet validators via Helius simulateTransaction (0 SOL spent) and returns real validator logs & compute units.',
+          default: false,
+        },
+        tamperPrecompileSig: {
+          type: 'boolean',
+          description:
+            'Optional adversarial proof: when true alongside simulateOnMainnet, flips 1 bit in the Ed25519SigVerify precompile signature to verify Solana Mainnet validators reject forged precompile bytes.',
+          default: false,
+        },
+        feePayer: {
+          type: 'string',
+          description: 'Optional Base58 Solana wallet address to use as the simulation feePayer.',
         },
         offline: {
           type: 'boolean',
@@ -953,7 +970,7 @@ async function executeToolCall(name, rawArgs, ctx) {
       return makeToolResult({ ok: false, error: `No stored audit found for auditId "${reqId}"` }, true);
     }
 
-    const isOfflineReceipt = Boolean(ctx.client.config.offline || stored.mode === 'fixture');
+    const isOfflineReceipt = Boolean(ctx.client.config.offline || args.offline || stored.mode === 'fixture');
     const curTelemetry = ctx.helius
       ? await ctx.helius
           .fetchAlpenglowTelemetry({ offline: isOfflineReceipt })
@@ -967,12 +984,29 @@ async function executeToolCall(name, rawArgs, ctx) {
       { freshness },
     );
 
+    let simulation = null;
+    if (args.simulateOnMainnet && envelope.ok && ctx.helius) {
+      const wantTamper = Boolean(args.tamperPrecompileSig);
+      const compiled = compileSolanaEnvelopeTransaction(envelope, ctx.attestationKeypair, {
+        recentBlockhash: curTelemetry?.finalizedBlockhash || envelope.finalizedBlockhash,
+        feePayer: typeof args.feePayer === 'string' ? args.feePayer : undefined,
+        tamperPrecompileSig: wantTamper,
+      });
+      if (compiled.ok) {
+        simulation = await ctx.helius.simulateSolanaTransaction(compiled.transactionBase64, {
+          offline: Boolean(ctx.client.config.offline || args.offline),
+          tamperedPrecompileSig: wantTamper,
+        });
+      }
+    }
+
     return makeToolResult(
       {
         ok: true,
         auditId: stored.auditId || stored.receipt.auditId,
         freshness,
         envelope,
+        ...(simulation ? { simulation } : {}),
       },
       false,
     );

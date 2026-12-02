@@ -838,4 +838,241 @@ export class HeliusForensicsClient {
       clearTimeout(timer);
     }
   }
+
+  /**
+   * Dry-run a compiled Solana v0 transaction (`Ed25519SigVerify` + `Memo`) on
+   * live Solana mainnet via Helius `simulateTransaction` (zero SOL spent).
+   *
+   * Security: API key is strictly redacted from all returned fields and errors.
+   *
+   * @param {string} transactionBase64
+   * @param {{ offline?: boolean, tamperedPrecompileSig?: boolean, commitment?: string }} [options]
+   */
+  async simulateSolanaTransaction(transactionBase64, options = {}) {
+    const started = Date.now();
+    const fetchedAt = new Date().toISOString();
+    const txB64 = String(transactionBase64 || '').trim();
+    const tampered = Boolean(options.tamperedPrecompileSig);
+    const commitment = options.commitment || 'finalized';
+
+    if (!txB64) {
+      return {
+        available: false,
+        simulated: false,
+        passed: false,
+        error: 'transactionBase64 is required',
+      };
+    }
+
+    if (options.offline || !this.apiKey) {
+      return {
+        available: false,
+        simulated: false,
+        passed: false,
+        mode: options.offline ? 'offline' : 'unconfigured',
+        reason: options.offline
+          ? 'Offline mode active — live Solana mainnet simulateTransaction skipped (configure HELIUS_API_KEY and disable offline mode to dry-run on mainnet validators).'
+          : 'HELIUS_API_KEY not configured — live Solana mainnet simulateTransaction unavailable.',
+        fetchedAt,
+      };
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const wireId = `helius_sim_${crypto.randomBytes(4).toString('hex')}`;
+
+    try {
+      const rpcBody = {
+        jsonrpc: '2.0',
+        id: 'sim_ed25519_envelope',
+        method: 'simulateTransaction',
+        params: [
+          txB64,
+          {
+            encoding: 'base64',
+            sigVerify: false,
+            replaceRecentBlockhash: true,
+            commitment,
+          },
+        ],
+      };
+
+      const res = await this.fetchImpl(`${this.rpcBase}/?api-key=${encodeURIComponent(this.apiKey)}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify(rpcBody),
+        signal: controller.signal,
+      });
+
+      const rawText = await res.text();
+      const latencyMs = Math.max(1, Date.now() - started);
+      const rawSha256 = sha256Hex(rawText);
+
+      if (!res.ok) {
+        return {
+          available: false,
+          simulated: false,
+          passed: false,
+          latencyMs,
+          fetchedAt,
+          error: `Helius simulateTransaction HTTP ${res.status}`,
+        };
+      }
+
+      let parsed = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return {
+          available: false,
+          simulated: false,
+          passed: false,
+          latencyMs,
+          fetchedAt,
+          error: 'Helius simulateTransaction returned non-JSON payload',
+        };
+      }
+
+      return parseSimulationResult(parsed, {
+        wireId,
+        rpcBase: this.rpcBase,
+        latencyMs,
+        fetchedAt,
+        rawSha256,
+        commitment,
+        tamperedPrecompileSig: tampered,
+      });
+    } catch (err) {
+      const msg = redactSecret(err instanceof Error ? err.message : String(err), this.apiKey);
+      return {
+        available: false,
+        simulated: false,
+        passed: false,
+        latencyMs: Math.max(1, Date.now() - started),
+        fetchedAt,
+        error: `Helius simulateTransaction failed: ${msg}`,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Parse a Solana JSON-RPC `simulateTransaction` response into a structured
+ * on-chain validator proof for `Ed25519SigVerify` + `Memo`.
+ *
+ * @param {any} rpcResponse
+ * @param {{ wireId?: string, rpcBase?: string, latencyMs?: number, fetchedAt?: string, rawSha256?: string, commitment?: string, tamperedPrecompileSig?: boolean }} [meta]
+ */
+export function parseSimulationResult(rpcResponse, meta = {}) {
+  const rpcError = rpcResponse?.error ?? null;
+  if (rpcError) {
+    return {
+      available: true,
+      simulated: true,
+      passed: false,
+      ed25519PrecompilePassed: false,
+      memoProgramPassed: false,
+      rpcError: {
+        code: rpcError.code ?? null,
+        message: String(rpcError.message ?? 'RPC error'),
+        data: rpcError.data ?? null,
+      },
+      err: rpcError.data?.err ?? rpcError.message ?? 'RPC_ERROR',
+      logs: Array.isArray(rpcError.data?.logs) ? rpcError.data.logs : [],
+      unitsConsumed: safeNum(rpcError.data?.unitsConsumed, 0),
+      slot: safeNum(rpcResponse?.result?.context?.slot, 0) || null,
+      commitment: meta.commitment || 'finalized',
+      tamperedPrecompileSig: Boolean(meta.tamperedPrecompileSig),
+      latencyMs: meta.latencyMs ?? 0,
+      fetchedAt: meta.fetchedAt ?? new Date().toISOString(),
+      rawSha256: meta.rawSha256 ?? null,
+      source: 'helius_mainnet_simulate_transaction',
+      wireEntry: meta.wireId
+        ? {
+            id: meta.wireId,
+            sourceType: 'helius_rpc',
+            method: 'POST',
+            x402Path: '/helius/rpc/simulateTransaction',
+            url: `${meta.rpcBase || HELIUS_RPC_BASE}/?api-key=<redacted>`,
+            mode: 'helius_rpc',
+            status: 200,
+            latencyMs: meta.latencyMs ?? 0,
+            fetchedAt: meta.fetchedAt ?? new Date().toISOString(),
+            rawSha256: meta.rawSha256 ?? null,
+            costUsdc: 0,
+            simulatedX402CostUsdc: 0,
+            fulfillmentSource: 'helius_mainnet_simulate_transaction',
+            rpcMethods: ['simulateTransaction'],
+          }
+        : null,
+    };
+  }
+
+  const contextSlot = safeNum(rpcResponse?.result?.context?.slot, 0) || null;
+  const val = rpcResponse?.result?.value ?? {};
+  const err = val.err ?? null;
+  const logs = Array.isArray(val.logs) ? val.logs.map((l) => String(l)) : [];
+  const unitsConsumed = safeNum(val.unitsConsumed, 0);
+  const replacementBlockhash = val.replacementBlockhash?.blockhash ?? null;
+
+  const passed = err === null;
+  const memoProgramPassed =
+    passed &&
+    logs.some((l) => l.includes('Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success'));
+  // Solana runtime enforces Ed25519SigVerify precompile (ix[0]) before executing ix[1] (Memo).
+  // If ix[0] fails cryptographic verification, Solana aborts with InstructionError [0, ...] before ix[1] runs.
+  const precompileRejected =
+    Boolean(
+      err &&
+        typeof err === 'object' &&
+        Array.isArray(err.InstructionError) &&
+        err.InstructionError[0] === 0,
+    );
+  const ed25519PrecompilePassed = passed && memoProgramPassed;
+  const memoLogLine =
+    logs.find((l) => l.includes('Program log: Memo') || l.includes('zoll:v1:')) ?? null;
+
+  return {
+    available: true,
+    simulated: true,
+    passed,
+    ed25519PrecompilePassed,
+    precompileRejected,
+    memoProgramPassed,
+    memoLogLine,
+    err,
+    slot: contextSlot,
+    unitsConsumed,
+    replacementBlockhash,
+    logs,
+    commitment: meta.commitment || 'finalized',
+    tamperedPrecompileSig: Boolean(meta.tamperedPrecompileSig),
+    latencyMs: meta.latencyMs ?? 0,
+    fetchedAt: meta.fetchedAt ?? new Date().toISOString(),
+    rawSha256: meta.rawSha256 ?? null,
+    source: 'helius_mainnet_simulate_transaction',
+    wireEntry: meta.wireId
+      ? {
+          id: meta.wireId,
+          sourceType: 'helius_rpc',
+          method: 'POST',
+          x402Path: '/helius/rpc/simulateTransaction',
+          url: `${meta.rpcBase || HELIUS_RPC_BASE}/?api-key=<redacted>`,
+          mode: 'helius_rpc',
+          status: 200,
+          latencyMs: meta.latencyMs ?? 0,
+          fetchedAt: meta.fetchedAt ?? new Date().toISOString(),
+          rawSha256: meta.rawSha256 ?? null,
+          costUsdc: 0,
+          simulatedX402CostUsdc: 0,
+          fulfillmentSource: 'helius_mainnet_simulate_transaction',
+          rpcMethods: ['simulateTransaction'],
+        }
+      : null,
+  };
 }

@@ -39,7 +39,7 @@ Anza's **Alpenglow** upgrade slashed Solana finality from `12.8s` to **`100–22
 
 1. **Ghost Liquidity Finalized Vault Diff (Check #9):** Reads the pool's actual on-chain SPL/Token-2022 vaults at `commitment: "finalized"` via Helius RPC and diffs live finalized vault USD against CoinGecko's indexed `reserve_in_usd`. Catches active LP rug pulls during the indexer lag window (`>30%` vault drain triggers an instant **HARD `BLOCK`**).
 2. **Consensus-Aware Votor Telemetry Gate (Check #9):** Measures live `processed` vs. `confirmed` vs. `finalized` slot lag, `0%` on-chain vote bloat, and non-vote TPS in real time (`ALPENGLOW_FAST_TRACK` vs. `ALPENGLOW_STANDARD` vs. `CONSENSUS_TURBULENCE`), adjusting risk scoring if consensus handovers degrade.
-3. **Slot-Bound Ed25519 Clearing Passports + Native Solana `Ed25519SigVerify` Precompile Envelopes:** Pins every Ed25519 Clearing Certificate to the exact `finalizedSlot` & `finalizedBlockhash` with a strict **`+25`-slot TTL**, and compiles a spec-accurate `Ed25519SigVerify111111111111111111111111111` precompile instruction + `Memo` receipt anchor + guarded Jupiter swap—preventing stale-audit MEV and prompt-injected wallet signers.
+3. **Slot-Bound Ed25519 Clearing Passports + Live Mainnet-Simulated `Ed25519SigVerify` Precompile Envelopes:** Pins every Ed25519 Clearing Certificate to the exact `finalizedSlot` & `finalizedBlockhash` with a strict **`+25`-slot TTL**, compiles a zero-dependency Solana **`v0` Versioned Transaction** (`Ed25519SigVerify111111111111111111111111111` + `Memo` anchor + guarded Jupiter swap), and verifies it directly against live Solana mainnet validators via zero-SOL **`simulateTransaction`** (`POST /api/simulate-envelope` or MCP `simulateOnMainnet: true`) — including a 1-bit signature tamper proof that real mainnet validators reject with `InstructionError[0]`.
 4. **Live Round-Trip `Buy → Sell` Honeypot Proof (Check #10):** Quotes a live `$1,000` Buy (`USDC → Token`) via Jupiter and immediately quotes the reverse Sell (`Token → USDC`), proving capital retention and triggering a **HARD `BLOCK`** on sell-trap honeypots or `≥45%` round-trip friction.
 
 <p align="center">
@@ -173,7 +173,7 @@ npm start
 # 2. Or start the MCP Server over stdio directly
 npm run mcp
 
-# 3. Run the 23-test security, verification & secret-hygiene suite
+# 3. Run the 24-test security, verification & secret-hygiene suite
 npm test
 ```
 
@@ -195,7 +195,7 @@ npm test
 - **Hard `BudgetGuard` circuit breaker:** Enforces isolated per-audit (`$0.025`) and per-session (`$0.50`) USDC spending caps *before* signing any x402 payment (with single-refund protection against non-2xx double-refunds), returning HTTP `402 BUDGET_EXCEEDED` on breach.
 - **Pinned Ed25519 & fail-closed slot TTL:** Receipt verification pins Zoll's trusted Ed25519 SPKI key with `crypto.timingSafeEqual`, authenticates `finalizedSlot`, `validUntilSlot`, `finalizedBlockhash`, and `reasonsDigest` inside the signed canonical payload, fails closed on missing/stale slots, and refuses swap envelopes on expired passports.
 - **Strict secret redaction & localhost CORS:** `.env` and `data/` (local ledger & Ed25519 key) are gitignored; Helius RPC URLs are always redacted to `?api-key=<redacted>` across wire logs, provenance records, and error messages; HTTP CORS is restricted to exact `localhost` / `127.0.0.1` origins and the spend ledger rejects duplicate `auditId` overwrites (`409 AUDIT_ID_CONFLICT`).
-- **Verified CI:** `tests/test_guard.mjs` runs **23 automated tests** covering x402 v2 header decoding, `BudgetGuard` concurrency & single-refund invariants, 10-check scoring, adversarial Hallucination Polygraph evasion resistance, Jupiter Guard, Helius SPL/Token-2022 + Ghost Liquidity + Alpenglow Votor parsing, Round-Trip Honeypot detection, Ed25519 pubkey pinning & slot-TTL tamper detection, Solana `Ed25519SigVerify` precompile verification, MCP stdio + HTTP `/mcp` + `/llms.txt`, and a repo-wide secret & local-path leak scan.
+- **Verified CI:** `tests/test_guard.mjs` runs **24 automated tests** covering x402 v2 header decoding, `BudgetGuard` concurrency & single-refund invariants, 10-check scoring, adversarial Hallucination Polygraph evasion resistance, Jupiter Guard, Helius SPL/Token-2022 + Ghost Liquidity + Alpenglow Votor parsing, Round-Trip Honeypot detection, Ed25519 pubkey pinning & slot-TTL tamper detection, zero-dep Solana `v0` `Ed25519SigVerify` precompile compilation & `simulateTransaction` validator proofs, MCP stdio + HTTP `/mcp` + `/llms.txt`, and a repo-wide secret & local-path leak scan.
 
 ---
 

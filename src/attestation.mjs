@@ -24,6 +24,102 @@ export const CLEARING_CERT_SCHEMA = 'zoll/clearing-certificate/v1';
 export const DEFAULT_PASSPORT_TTL_SLOTS = 25; // ~5.5s-10s under Alpenglow 150-220ms slots
 export const SOLANA_ED25519_PROGRAM_ID = 'Ed25519SigVerify111111111111111111111111111';
 export const SOLANA_MEMO_PROGRAM_ID = 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr';
+// Public, permanently funded System-Program-owned mainnet account used solely as a
+// read-only dry-run feePayer for zero-SOL `simulateTransaction` (sigVerify: false) when
+// the caller does not supply their own wallet address. Override via SOLANA_SIMULATION_FEE_PAYER.
+export const DEFAULT_SIMULATION_FEE_PAYER =
+  process.env.SOLANA_SIMULATION_FEE_PAYER || '5tzFkiKscXHK5ZXCGbXZxdw7gTjjD1mBwuoFbhUvuAi9';
+export const SOLANA_TX_MTU_BYTES = 1232;
+const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+const BASE58_MAP = new Map([...BASE58_ALPHABET].map((ch, idx) => [ch, BigInt(idx)]));
+
+/**
+ * Pure Node 24 Base58 encoder (zero external dependencies).
+ *
+ * @param {Uint8Array | Buffer} input
+ * @returns {string}
+ */
+export function base58Encode(input) {
+  const bytes = Buffer.from(input);
+  if (bytes.length === 0) return '';
+  let leadingZeros = 0;
+  while (leadingZeros < bytes.length && bytes[leadingZeros] === 0) leadingZeros += 1;
+
+  let value = 0n;
+  for (const b of bytes) {
+    value = (value << 8n) | BigInt(b);
+  }
+  const chars = [];
+  while (value > 0n) {
+    const rem = Number(value % 58n);
+    chars.push(BASE58_ALPHABET[rem]);
+    value /= 58n;
+  }
+  for (let i = 0; i < leadingZeros; i += 1) chars.push('1');
+  return chars.reverse().join('');
+}
+
+/**
+ * Pure Node 24 Base58 decoder (zero external dependencies).
+ *
+ * @param {string} str
+ * @param {number} [expectedLength]
+ * @returns {Buffer}
+ */
+export function base58Decode(str, expectedLength = null) {
+  const clean = String(str ?? '').trim();
+  if (!clean) throw new Error('Invalid Base58 string: empty');
+
+  let leadingZeros = 0;
+  while (leadingZeros < clean.length && clean[leadingZeros] === '1') leadingZeros += 1;
+
+  let value = 0n;
+  for (let i = 0; i < clean.length; i += 1) {
+    const digit = BASE58_MAP.get(clean[i]);
+    if (digit === undefined) {
+      throw new Error(`Invalid Base58 character "${clean[i]}"`);
+    }
+    value = value * 58n + digit;
+  }
+
+  const tail = [];
+  while (value > 0n) {
+    tail.push(Number(value & 0xffn));
+    value >>= 8n;
+  }
+  tail.reverse();
+
+  const out = Buffer.concat([Buffer.alloc(leadingZeros, 0), Buffer.from(tail)]);
+  if (expectedLength !== null && out.length !== expectedLength) {
+    throw new Error(`Decoded Base58 length ${out.length} does not match expected ${expectedLength} bytes`);
+  }
+  return out;
+}
+
+/**
+ * Solana ShortVec (`compact-u16`) wire encoder.
+ *
+ * @param {number} value
+ * @returns {Buffer}
+ */
+export function encodeCompactU16(value) {
+  let rem = Math.trunc(Number(value));
+  if (!Number.isFinite(rem) || rem < 0 || rem > 0xffff) {
+    throw new Error(`compact-u16 out of range: ${value}`);
+  }
+  const out = [];
+  for (;;) {
+    let elem = rem & 0x7f;
+    rem >>= 7;
+    if (rem === 0) {
+      out.push(elem);
+      break;
+    }
+    elem |= 0x80;
+    out.push(elem);
+  }
+  return Buffer.from(out);
+}
 
 /**
  * Deterministic recursive key-sorted JSON serializer for canonical signing.
@@ -415,7 +511,7 @@ export function buildSolanaEd25519SwapEnvelope(
     };
   }
 
-  return {
+  const baseEnvelope = {
     ok: true,
     allowed,
     verdict: receipt.verdict,
@@ -434,18 +530,155 @@ export function buildSolanaEd25519SwapEnvelope(
         dataByteLength: ed25519IxData.length,
         attestedMessage: compactMsg,
         publicKeyHex: pubkey32.toString('hex'),
+        publicKeyBase58: base58Encode(pubkey32),
         keyId: att.keyId,
       },
       {
         index: 1,
         role: 'ONCHAIN_RECEIPT_ANCHOR',
         programId: SOLANA_MEMO_PROGRAM_ID,
-        accounts: [],
+        accounts: [base58Encode(pubkey32)],
         dataUtf8: memoText,
         dataBase64: Buffer.from(memoText, 'utf8').toString('base64'),
       },
       swapInstruction,
     ],
+  };
+
+  const compiledTransaction = compileSolanaEnvelopeTransaction(baseEnvelope, keypair, {
+    recentBlockhash: payloadObj.finalizedBlockhash,
+  });
+
+  return {
+    ...baseEnvelope,
+    compiledTransaction,
+  };
+}
+
+/**
+ * Compile a spec-exact Solana Versioned Transaction (`v0`, zero dependencies)
+ * bundling `Ed25519SigVerify111111111111111111111111111` (ix[0]) +
+ * `MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr` (ix[1]), ready for live
+ * Solana Mainnet `simulateTransaction` (zero SOL spent) or wallet signing.
+ *
+ * @param {any} envelope
+ * @param {ReturnType<typeof loadOrCreateAttestationKeypair>} keypair
+ * @param {{ recentBlockhash?: string | null, feePayer?: string | null, tamperPrecompileSig?: boolean }} [options]
+ */
+export function compileSolanaEnvelopeTransaction(envelope, keypair, options = {}) {
+  if (!envelope?.ok || !Array.isArray(envelope.instructions) || envelope.instructions.length < 2) {
+    return {
+      ok: false,
+      error: 'Valid envelope with Ed25519SigVerify + Memo instructions is required.',
+    };
+  }
+  if (!keypair?.privateKey || !keypair?.publicKeySpkiB64) {
+    return {
+      ok: false,
+      error: 'Signing keypair is required to compile Solana v0 transaction.',
+    };
+  }
+
+  const edIx = envelope.instructions[0];
+  const memoIx = envelope.instructions[1];
+  const spkiDer = Buffer.from(keypair.publicKeySpkiB64, 'base64');
+  const zollPubkey32 = spkiDer.subarray(spkiDer.length - 32);
+  const zollPubkeyBase58 = base58Encode(zollPubkey32);
+
+  let feePayerBase58 =
+    typeof options.feePayer === 'string' && options.feePayer.trim()
+      ? options.feePayer.trim()
+      : DEFAULT_SIMULATION_FEE_PAYER;
+  let feePayer32;
+  try {
+    feePayer32 = base58Decode(feePayerBase58, 32);
+  } catch {
+    feePayerBase58 = DEFAULT_SIMULATION_FEE_PAYER;
+    feePayer32 = base58Decode(feePayerBase58, 32);
+  }
+
+  const ed25519Program32 = base58Decode(SOLANA_ED25519_PROGRAM_ID, 32);
+  const memoProgram32 = base58Decode(SOLANA_MEMO_PROGRAM_ID, 32);
+
+  // Use provided recentBlockhash or envelope.finalizedBlockhash (32B Base58); fallback to zero hash
+  let blockhashStr =
+    typeof options.recentBlockhash === 'string' && options.recentBlockhash.trim()
+      ? options.recentBlockhash.trim()
+      : typeof envelope.finalizedBlockhash === 'string' && envelope.finalizedBlockhash.trim()
+        ? envelope.finalizedBlockhash.trim()
+        : null;
+  let blockhash32 = Buffer.alloc(32, 0);
+  if (blockhashStr) {
+    try {
+      blockhash32 = base58Decode(blockhashStr, 32);
+    } catch {
+      blockhashStr = base58Encode(blockhash32);
+    }
+  } else {
+    blockhashStr = base58Encode(blockhash32);
+  }
+
+  const edData = Buffer.from(edIx.dataBase64 || '', 'base64');
+  const tampered = Boolean(options.tamperPrecompileSig);
+  if (tampered && edData.length >= 80) {
+    // Flip 1 bit in the 64-byte Ed25519 signature inside ix[0] (offset 16..79)
+    edData[16] ^= 0x01;
+  }
+  const memoData = Buffer.from(memoIx.dataBase64 || '', 'base64');
+
+  // Solana v0 Versioned Message binary layout:
+  // [0x80] version prefix (v0)
+  // [numRequiredSignatures=1, numReadonlySigned=0, numReadonlyUnsigned=2]
+  // [compact_u16(3), feePayer(32B), Ed25519SigVerify(32B), Memo(32B)]
+  // [recentBlockhash(32B)]
+  // [compact_u16(2), ix0, ix1]
+  // [compact_u16(0)] (no address table lookups)
+  const compileIx = (programIdIndex, accountIndices, dataBuf) =>
+    Buffer.concat([
+      Buffer.from([programIdIndex]),
+      encodeCompactU16(accountIndices.length),
+      Buffer.from(accountIndices),
+      encodeCompactU16(dataBuf.length),
+      dataBuf,
+    ]);
+
+  const compiledIx0 = compileIx(1, [], edData);
+  const compiledIx1 = compileIx(2, [], memoData);
+
+  const messageBytes = Buffer.concat([
+    Buffer.from([0x80]), // VersionedMessage::V0
+    Buffer.from([1, 0, 2]), // header: 1 writable signer, 0 readonly signed, 2 readonly unsigned
+    encodeCompactU16(3),
+    feePayer32,
+    ed25519Program32,
+    memoProgram32,
+    blockhash32,
+    encodeCompactU16(2),
+    compiledIx0,
+    compiledIx1,
+    encodeCompactU16(0), // addressTableLookups = []
+  ]);
+
+  const txSig64 =
+    feePayerBase58 === zollPubkeyBase58
+      ? crypto.sign(null, messageBytes, keypair.privateKey)
+      : Buffer.alloc(64, 0);
+  const txBytes = Buffer.concat([encodeCompactU16(1), txSig64, messageBytes]);
+
+  return {
+    ok: true,
+    version: 'v0',
+    tamperedPrecompileSig: tampered,
+    feePayer: feePayerBase58,
+    zollAttestationPubkey: zollPubkeyBase58,
+    recentBlockhash: blockhashStr,
+    txSignatureBase58: base58Encode(txSig64),
+    instructionCount: 2,
+    programs: [SOLANA_ED25519_PROGRAM_ID, SOLANA_MEMO_PROGRAM_ID],
+    byteLength: txBytes.length,
+    mtuBytes: SOLANA_TX_MTU_BYTES,
+    fitsSolanaMtu: txBytes.length <= SOLANA_TX_MTU_BYTES,
+    transactionBase64: txBytes.toString('base64'),
   };
 }
 

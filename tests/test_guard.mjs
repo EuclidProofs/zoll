@@ -46,10 +46,17 @@ import {
   parseAlpenglowTelemetry,
   parseFinalizedVaultDiff,
   parseHeliusBatchResults,
+  parseSimulationResult,
 } from '../src/heliusClient.mjs';
 import {
+  SOLANA_ED25519_PROGRAM_ID,
+  SOLANA_MEMO_PROGRAM_ID,
+  base58Decode,
+  base58Encode,
   buildSolanaEd25519SwapEnvelope,
   checkPassportFreshness,
+  compileSolanaEnvelopeTransaction,
+  encodeCompactU16,
   loadOrCreateAttestationKeypair,
   signAuditReceipt,
   verifyAuditReceipt,
@@ -2157,4 +2164,211 @@ test('19. P1 #9/#10 & P2 #11/#12/#14: Localhost-only CORS, dynamic ALLOW reason,
   );
   assert.doesNotMatch(allowWithWarn.reasons[0], /^All \d+ deterministic/i);
   assert.match(allowWithWarn.reasons[0], /\d+\/\d+ deterministic checks passed \(flagged: /);
+});
+
+test('20. Zero-dep Solana v0 Ed25519SigVerify tx compiler, tamper rejection, and POST /api/simulate-envelope + MCP simulation', async () => {
+  // 1. Base58 round-trip & Solana program pubkeys = exact 32 bytes
+  assert.equal(base58Decode(SOLANA_ED25519_PROGRAM_ID, 32).length, 32);
+  assert.equal(base58Decode(SOLANA_MEMO_PROGRAM_ID, 32).length, 32);
+  assert.equal(
+    base58Encode(base58Decode(SOLANA_ED25519_PROGRAM_ID, 32)),
+    SOLANA_ED25519_PROGRAM_ID,
+  );
+  const leadingZeroBytes = Buffer.from([0, 0, 1, 2, 3, 255]);
+  assert.deepEqual(base58Decode(base58Encode(leadingZeroBytes)), leadingZeroBytes);
+
+  // 2. Solana ShortVec (compact-u16) edge cases
+  assert.deepEqual([...encodeCompactU16(0)], [0x00]);
+  assert.deepEqual([...encodeCompactU16(127)], [0x7f]);
+  assert.deepEqual([...encodeCompactU16(128)], [0x80, 0x01]);
+  assert.deepEqual([...encodeCompactU16(359)], [0xe7, 0x02]);
+
+  // 3. Compile Solana v0 transaction from a signed Clearing Certificate envelope
+  const keypair = loadOrCreateAttestationKeypair({
+    keyPath: path.join(os.tmpdir(), `zoll-sim-key-${Date.now()}.json`),
+  });
+  const { receipt, jupiter } = await runFixtureAudit('healthy_liquid');
+  receipt.attestation = signAuditReceipt(receipt, keypair);
+  const envelope = buildSolanaEd25519SwapEnvelope(receipt, jupiter, keypair);
+
+  assert.equal(envelope.ok, true);
+  assert.equal(envelope.compiledTransaction.ok, true);
+  assert.equal(envelope.compiledTransaction.version, 'v0');
+  assert.equal(envelope.compiledTransaction.fitsSolanaMtu, true);
+  assert.ok(envelope.compiledTransaction.byteLength < 1232);
+
+  const txBytes = Buffer.from(envelope.compiledTransaction.transactionBase64, 'base64');
+  // [0]=1 sig, [1..64]=64B sig, [65]=0x80 (v0 prefix), [66..68]=header [1,0,2]
+  assert.equal(txBytes[0], 1);
+  assert.equal(txBytes[65], 0x80);
+  assert.deepEqual([...txBytes.subarray(66, 69)], [1, 0, 2]);
+
+  // 1-bit tampered precompile tx differs by exactly 1 bit inside the Ed25519 signature
+  const tamperedTx = compileSolanaEnvelopeTransaction(envelope, keypair, {
+    tamperPrecompileSig: true,
+  });
+  assert.equal(tamperedTx.ok, true);
+  assert.equal(tamperedTx.tamperedPrecompileSig, true);
+  const tamperedBytes = Buffer.from(tamperedTx.transactionBase64, 'base64');
+  assert.equal(tamperedBytes.length, txBytes.length);
+  let diffBytes = 0;
+  for (let i = 0; i < txBytes.length; i += 1) {
+    if (txBytes[i] !== tamperedBytes[i]) diffBytes += 1;
+  }
+  assert.equal(diffBytes, 1, 'Tampered v0 tx must flip exactly 1 byte in Ed25519SigVerify ix[0]');
+
+  // 4. parseSimulationResult handles both mainnet validator PASS and InstructionError[0] tamper REJECT
+  const passParsed = parseSimulationResult(
+    {
+      jsonrpc: '2.0',
+      id: 'sim_ed25519_envelope',
+      result: {
+        context: { slot: 476757900 },
+        value: {
+          err: null,
+          unitsConsumed: 46987,
+          replacementBlockhash: { blockhash: 'EuwYXousv26NtaijUjHHmrJZZwm2dsPyhnXnvJnswktC' },
+          logs: [
+            'Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]',
+            `Program log: Memo (len 129): "zoll:v1:${receipt.auditId}:ALLOW"`,
+            'Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr consumed 46987 of 203000 compute units',
+            'Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success',
+          ],
+        },
+      },
+    },
+    { wireId: 'helius_sim_pass', latencyMs: 55, rawSha256: 'abc123' },
+  );
+  assert.equal(passParsed.passed, true);
+  assert.equal(passParsed.ed25519PrecompilePassed, true);
+  assert.equal(passParsed.memoProgramPassed, true);
+  assert.equal(passParsed.precompileRejected, false);
+  assert.equal(passParsed.unitsConsumed, 46987);
+  assert.doesNotMatch(passParsed.wireEntry.url, /secret/i);
+
+  const rejectParsed = parseSimulationResult(
+    {
+      jsonrpc: '2.0',
+      id: 'sim_ed25519_envelope',
+      result: {
+        context: { slot: 476757901 },
+        value: {
+          err: { InstructionError: [0, { Custom: 0 }] },
+          unitsConsumed: 0,
+          logs: [],
+        },
+      },
+    },
+    { tamperedPrecompileSig: true, latencyMs: 51 },
+  );
+  assert.equal(rejectParsed.passed, false);
+  assert.equal(rejectParsed.ed25519PrecompilePassed, false);
+  assert.equal(rejectParsed.precompileRejected, true);
+  assert.equal(rejectParsed.memoProgramPassed, false);
+
+  // 5. End-to-end mocked Helius simulateTransaction via POST /api/simulate-envelope and MCP tool
+  const fakeSecret = 'helius-super-secret-key-999';
+  const mockHeliusFetch = async (url, init) => {
+    const reqBody = JSON.parse(String(init?.body || '{}'));
+    if (reqBody.method === 'simulateTransaction') {
+      const b64 = reqBody.params[0];
+      const isTampered = b64 === tamperedTx.transactionBase64;
+      const body = isTampered
+        ? {
+            jsonrpc: '2.0',
+            id: reqBody.id,
+            result: {
+              context: { slot: 476757905 },
+              value: { err: { InstructionError: [0, { Custom: 0 }] }, unitsConsumed: 0, logs: [] },
+            },
+          }
+        : {
+            jsonrpc: '2.0',
+            id: reqBody.id,
+            result: {
+              context: { slot: 476757904 },
+              value: {
+                err: null,
+                unitsConsumed: 46987,
+                logs: [
+                  'Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]',
+                  'Program log: Memo (len 129): "zoll:v1:ok"',
+                  'Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success',
+                ],
+              },
+            },
+          };
+      return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+    }
+    return { ok: true, status: 200, text: async () => '[]' };
+  };
+
+  const mockHelius = new HeliusForensicsClient({ apiKey: fakeSecret, fetchImpl: mockHeliusFetch });
+  const liveSimValid = await mockHelius.simulateSolanaTransaction(
+    envelope.compiledTransaction.transactionBase64,
+  );
+  assert.equal(liveSimValid.passed, true);
+  assert.equal(liveSimValid.ed25519PrecompilePassed, true);
+  assert.equal(liveSimValid.memoProgramPassed, true);
+  assert.ok(!JSON.stringify(liveSimValid).includes(fakeSecret), 'API key must never leak');
+
+  const liveSimTampered = await mockHelius.simulateSolanaTransaction(tamperedTx.transactionBase64, {
+    tamperedPrecompileSig: true,
+  });
+  assert.equal(liveSimTampered.passed, false);
+  assert.equal(liveSimTampered.precompileRejected, true);
+
+  // HTTP POST /api/simulate-envelope and MCP build_verified_swap_envelope(simulateOnMainnet: true)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zoll-sim-api-'));
+  const server = createServer({
+    offline: true,
+    mode: 'fixture',
+    persistLedger: false,
+    ledgerPath: path.join(tmpDir, 'ledger.json'),
+    attestationKeyPath: path.join(tmpDir, 'key.json'),
+  });
+  const ctx = server.appContext;
+  ctx.helius = mockHelius;
+
+  const auditRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/audit',
+    body: { fixtureId: 'healthy_liquid', orderSizeUsd: 1000, offline: true },
+  });
+  assert.equal(auditRes.statusCode, 200);
+  const audited = auditRes.json;
+
+  // HTTP POST /api/simulate-envelope with offline: false uses mocked mainnet RPC
+  const httpSimRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/simulate-envelope',
+    body: { auditId: audited.auditId, offline: false },
+  });
+  assert.equal(httpSimRes.statusCode, 200);
+  const httpSimJson = httpSimRes.json;
+  assert.equal(httpSimJson.ok, true);
+  assert.equal(httpSimJson.compiledTransaction.version, 'v0');
+  assert.equal(httpSimJson.simulation.simulated, true);
+  assert.equal(httpSimJson.simulation.passed, true);
+  assert.equal(httpSimJson.simulation.ed25519PrecompilePassed, true);
+
+  // MCP build_verified_swap_envelope with simulateOnMainnet: true (offline mode skips gracefully)
+  const mcpSimResp = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 950,
+      method: 'tools/call',
+      params: {
+        name: 'build_verified_swap_envelope',
+        arguments: { auditId: audited.auditId, simulateOnMainnet: true, offline: true },
+      },
+    },
+    ctx,
+  );
+  assert.equal(mcpSimResp.result.isError, false);
+  const mcpSimData = JSON.parse(mcpSimResp.result.content[0].text);
+  assert.equal(mcpSimData.ok, true);
+  assert.equal(mcpSimData.envelope.compiledTransaction.version, 'v0');
+  assert.equal(mcpSimData.simulation.simulated, false);
+  assert.equal(mcpSimData.simulation.mode, 'offline');
 });
