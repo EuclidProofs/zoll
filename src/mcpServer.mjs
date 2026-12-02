@@ -1,0 +1,1350 @@
+/**
+ * x402 Alpha Guard — Standards-Compliant Model Context Protocol (MCP) Server over stdio.
+ *
+ * Implements JSON-RPC 2.0 over newline-delimited stdio with zero external dependencies:
+ * - `initialize`
+ * - `notifications/initialized`
+ * - `ping`
+ * - `tools/list`
+ * - `tools/call`
+ *
+ * Exposes 4 grounded Solana CoinGecko x402 tools:
+ * 1. `audit_solana_token`
+ * 2. `scan_trending_solana_pools`
+ * 3. `verify_memo_grounding`
+ * 4. `get_x402_spend_ledger`
+ */
+
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { roundTo, safeNum } from './types.mjs';
+import { FIXTURE_IDS } from './fixtures.mjs';
+import { verifyMemoGrounding } from './groundingVerifier.mjs';
+import {
+  CLEARING_CERT_SCHEMA,
+  buildSolanaEd25519SwapEnvelope,
+  checkPassportFreshness,
+  verifyAuditReceipt,
+} from './attestation.mjs';
+import { computeAmmSlippageBps, computeMaxSafeClipUsd } from './riskEngine.mjs';
+import {
+  buildAgentBrief,
+  createAppContext,
+  fetchSearchPools,
+  fetchTrendingPools,
+  runFullAudit,
+} from './server.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+
+export const MCP_PROTOCOL_VERSION = '2024-11-05';
+export const MCP_SERVER_INFO = Object.freeze({
+  name: 'zoll',
+  version: '1.0.0',
+});
+
+/**
+ * Canonical MCP tool definitions returned by `tools/list`.
+ */
+export const MCP_TOOLS = Object.freeze([
+  {
+    name: 'audit_solana_token',
+    description:
+      'Run a full dual-source CoinGecko x402 + Helius Solana Mainnet RPC 8-check pre-trade risk audit on a Solana token (mint address, symbol/pool query, or calibration specimen). Returns an unambiguous machine-actionable agentDirective (ALLOW / CAP_SIZE / BLOCK), an Ed25519-signed AuditReceipt with SHA-256 provenance, a 100% grounded research memo, grounding report, and guarded Jupiter execution quote.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mintOrQuery: {
+          type: 'string',
+          description: 'Solana token mint address (base58) or token symbol / pool search query.',
+        },
+        orderSizeUsd: {
+          type: 'number',
+          description: 'Intended trade size in USD (default 2500).',
+          default: 2500,
+          minimum: 1,
+          maximum: 10000000,
+        },
+        maxSlippageBps: {
+          type: 'number',
+          description: 'Maximum acceptable AMM price impact in basis points (default 100 = 1.00%).',
+          default: 100,
+          minimum: 10,
+          maximum: 5000,
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'x402', 'api_key', 'public_hybrid', 'fixture'],
+          description: 'Optional CoinGecko data fulfillment mode override.',
+        },
+        fixtureId: {
+          type: 'string',
+          enum: [...FIXTURE_IDS],
+          description: 'Optional deterministic offline fixture ID for testing or demos.',
+        },
+        offline: {
+          type: 'boolean',
+          description: 'When true, executes deterministically offline using verified fixtures.',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'scan_trending_solana_pools',
+    description:
+      'Fetch trending Solana long-tail DEX pools via CoinGecko x402 / GeckoTerminal, attach deterministic pre-audit risk preview scores, and optionally filter by maxRiskScore.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'number',
+          description: 'Maximum number of pools to return (1-25, default 8).',
+          default: 8,
+          minimum: 1,
+          maximum: 25,
+        },
+        maxRiskScore: {
+          type: 'number',
+          description: 'Optional upper bound (0-100) on pre-audit previewRiskScore.',
+          minimum: 0,
+          maximum: 100,
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'x402', 'api_key', 'public_hybrid', 'fixture'],
+          description: 'Optional CoinGecko data fulfillment mode override.',
+        },
+        offline: {
+          type: 'boolean',
+          description: 'When true, returns verified offline trending Solana pool fixtures.',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'search_solana_pools',
+    description:
+      'Search Solana DEX pools by ticker, token name, or mint address via CoinGecko x402 / GeckoTerminal, returning ranked pools with liquidity, 24h volume, bot-churn, and pre-audit risk preview.',
+    inputSchema: {
+      type: 'object',
+      required: ['query'],
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Solana token symbol, name, or mint address to search.',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum pools to return (1-20, default 6).',
+          default: 6,
+          minimum: 1,
+          maximum: 20,
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'x402', 'api_key', 'public_hybrid', 'fixture'],
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'inspect_spl_contract',
+    description:
+      'Run a zero-x402-cost live Helius Solana Mainnet RPC forensic inspection on any SPL / Token-2022 mint: checks mintAuthority, freezeAuthority, Token-2022 permanentDelegate, transferFeeBps, transferHook, and Top-1/Top-5/Top-10 holder concentration with SHA-256 response digest. Ideal as a free honeypot pre-check before spending $0.015 on a full CoinGecko x402 audit.',
+    inputSchema: {
+      type: 'object',
+      required: ['mintAddress'],
+      properties: {
+        mintAddress: {
+          type: 'string',
+          description: 'Solana base58 SPL / Token-2022 mint address.',
+        },
+        fixtureId: {
+          type: 'string',
+          enum: [...FIXTURE_IDS],
+          description: 'Optional calibration specimen ID for deterministic offline testing.',
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'simulate_slippage_ladder',
+    description:
+      'Deterministically simulate exact constant-product AMM price impact across custom USD order sizes, calculate Max Safe Clip for a target maxSlippageBps, and recommend TWAP split-order chunking (chunksNeeded & recommendedChunkUsd). Accepts either a known reserveUsd or a stored auditId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reserveUsd: {
+          type: 'number',
+          description: 'Pool liquidity reserve in USD (optional if auditId is provided).',
+          minimum: 1,
+        },
+        auditId: {
+          type: 'string',
+          description: 'Optional stored auditId whose primary pool reserveUsd will be used.',
+        },
+        orderSizeUsd: {
+          type: 'number',
+          description: 'Target total trade size in USD for split-order sizing (default 10000).',
+          default: 10000,
+          minimum: 10,
+        },
+        maxSlippageBps: {
+          type: 'number',
+          description: 'Max acceptable price impact in bps (default 150 = 1.50%).',
+          default: 150,
+          minimum: 10,
+          maximum: 5000,
+        },
+        sizesUsd: {
+          type: 'array',
+          items: { type: 'number', minimum: 10 },
+          description: 'Custom USD ladder sizes (defaults to [100, 500, 1000, 2500, 5000, 10000, 25000, 50000]).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'compare_solana_candidates',
+    description:
+      'Audit and rank 2-5 candidate Solana tokens/fixtures side-by-side within BudgetGuard caps, returning a deterministic clearing table sorted by safety (ALLOW > CAP_SIZE > BLOCK, then lowest riskScore and highest maxSafeClipUsd) so an agent can pick the safest alpha play in one call.',
+    inputSchema: {
+      type: 'object',
+      required: ['candidates'],
+      properties: {
+        candidates: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 5,
+          items: { type: 'string' },
+          description: 'List of 1-5 Solana mint addresses, tickers, or fixture IDs (healthy_liquid, medium_cap_size, rug_wash_trap).',
+        },
+        orderSizeUsd: {
+          type: 'number',
+          default: 2500,
+          minimum: 10,
+        },
+        maxSlippageBps: {
+          type: 'number',
+          default: 150,
+          minimum: 10,
+          maximum: 5000,
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'x402', 'api_key', 'public_hybrid', 'fixture'],
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sweep_trending_alpha',
+    description:
+      'Autonomous Top-N Trending Solana Pool Sweep: scans live CoinGecko trending pools, picks the top candidates up to maxAudits (1-5) within BudgetGuard, runs full 8-check CoinGecko + Helius audits with Ed25519 certificates, and buckets them into SAFE_TO_TRADE (ALLOW), CAPPED (CAP_SIZE), and REJECTED_TRAPS (BLOCK).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        maxAudits: {
+          type: 'number',
+          description: 'Maximum pools to run full $0.015 audits on (1-5, default 3).',
+          default: 3,
+          minimum: 1,
+          maximum: 5,
+        },
+        orderSizeUsd: {
+          type: 'number',
+          default: 2500,
+          minimum: 10,
+        },
+        maxSlippageBps: {
+          type: 'number',
+          default: 150,
+          minimum: 10,
+          maximum: 5000,
+        },
+        maxPreviewRiskScore: {
+          type: 'number',
+          description: 'Optional pre-filter cap (0-100) on previewRiskScore before spending full audits.',
+          minimum: 0,
+          maximum: 100,
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'x402', 'api_key', 'public_hybrid', 'fixture'],
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_alpenglow_telemetry',
+    description:
+      'Fetch live Solana Mainnet Alpenglow (SIMD-0326 Votor) consensus telemetry via Helius RPC: processed/confirmed/finalized slot gap, estimated sub-second finality ms, average slot time, non-vote TPS, 0% on-chain vote share verification, and finalized blockhash.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'build_verified_swap_envelope',
+    description:
+      'Construct a ready-to-bundle Solana Execution Envelope for a signed Zoll Clearing Certificate: (1) native Solana Ed25519SigVerify precompile instruction bytes attesting to verdict/cap/slot-TTL, (2) Solana Memo program receipt anchor, and (3) guarded Jupiter swap spec—plus live Alpenglow slot-TTL freshness verification.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        auditId: {
+          type: 'string',
+          description: 'Stored auditId (or "latest") for which to build the Ed25519 Solana execution envelope.',
+          default: 'latest',
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'verify_memo_grounding',
+    description:
+      'Adversarial Hallucination Grounding Gate: verify every numeric claim in an AI research memo against an AuditReceipt cryptographic provenance map (provided as receiptJson or resolved by auditId).',
+    inputSchema: {
+      type: 'object',
+      required: ['memoText'],
+      properties: {
+        memoText: {
+          type: 'string',
+          description: 'Research memo text whose numeric claims will be verified.',
+        },
+        receiptJson: {
+          description: 'AuditReceipt JSON string (or object) containing a provenance map.',
+          oneOf: [{ type: 'string' }, { type: 'object' }],
+        },
+        auditId: {
+          type: 'string',
+          description: 'Optional stored auditId in the session ledger if receiptJson is omitted.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'verify_signed_receipt',
+    description:
+      'Cryptographically verify an Ed25519-signed Zoll Clearing Certificate (recomputes canonical JSON SHA-256, provenance digest, keyId, and Ed25519 signature) before executing downstream swaps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        receiptJson: {
+          description: 'Signed AuditReceipt JSON string (or object) containing an Ed25519 attestation block.',
+          oneOf: [{ type: 'string' }, { type: 'object' }],
+        },
+        auditId: {
+          type: 'string',
+          description: 'Optional stored auditId in the session ledger if receiptJson is omitted.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'get_x402_spend_ledger',
+    description:
+      'Return the Cost-of-Intelligence ROI Spend Ledger (total audits, x402 calls, USDC spent, verdict counts, capital audited, estimated loss prevented, ROI multiple, recent audits, and active BudgetGuard caps).',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+]);
+
+export const MCP_RESOURCES = Object.freeze([
+  {
+    uri: 'zoll://ledger/summary',
+    name: 'Cost-of-Intelligence ROI Spend Ledger',
+    description: 'Live x402 USDC spend, audits stamped, traps blocked, estimated loss prevented, ROI multiple, and BudgetGuard caps.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://trending/solana',
+    name: 'Live Solana Trending Pool Tape',
+    description: 'Current Solana long-tail trending pools from CoinGecko with deterministic pre-audit risk preview scores.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://audit/latest',
+    name: 'Latest Ed25519-Signed Clearing Certificate',
+    description: 'Most recent Clearing Certificate with machine-actionable agentDirective, 10-check breakdown, and slot-bound Ed25519 seal.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://alpenglow/telemetry',
+    name: 'Live Solana Alpenglow (Votor) Finality Telemetry',
+    description: 'Real-time processed/confirmed/finalized slot lag, estimated Votor finality ms, non-vote TPS, and finalized blockhash.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://policy/thresholds',
+    name: 'Deterministic 8-Check Customs Rulebook',
+    description: 'Exact check weights, verdict thresholds (ALLOW / CAP_SIZE / BLOCK), hard-veto triggers (SPL Freeze Auth, Token-2022 Permanent Delegate, thin-pool wash-churn), and AMM slippage formula.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://attestation/pubkey',
+    name: 'Ed25519 Clearing Bureau Public Key',
+    description: 'Active Ed25519 public key (keyId, SPKI base64, PEM, schema) for independent offline verification of Zoll Clearing Certificates.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://system/health',
+    name: 'Zoll Runtime & Upstream Health',
+    description: 'Live connectivity status for CoinGecko x402/Pro, Helius Solana Mainnet RPC, Ed25519 attestation signer, and BudgetGuard limits.',
+    mimeType: 'application/json',
+  },
+]);
+
+export const MCP_PROMPTS = Object.freeze([
+  {
+    name: 'pre_trade_due_diligence',
+    description: 'Full 4-step institutional Solana pre-trade clearance workflow (Helius SPL pre-check -> 8-check Zoll audit -> Ed25519 seal check -> Hallucination Polygraph gate).',
+    arguments: [
+      { name: 'mintOrQuery', description: 'Solana token mint address or ticker symbol', required: true },
+      { name: 'orderSizeUsd', description: 'Intended order size in USD (e.g. 5000)', required: false },
+      { name: 'maxSlippageBps', description: 'Max slippage tolerance in bps (e.g. 150)', required: false },
+    ],
+  },
+  {
+    name: 'sweep_solana_trending_safely',
+    description: 'Autonomously sweep the live Solana trending tape within BudgetGuard, reject wash-trading/honeypot traps, and rank the safest liquid alpha opportunities.',
+    arguments: [
+      { name: 'orderSizeUsd', description: 'Target allocation size per trade in USD', required: false },
+      { name: 'maxAudits', description: 'Max pools to audit (1-5)', required: false },
+    ],
+  },
+  {
+    name: 'verify_and_execute_handoff',
+    description: 'Multi-agent wallet-signer playbook: independently verify an Ed25519 Clearing Certificate and memo grounding before signing a Jupiter swap.',
+    arguments: [
+      { name: 'auditId', description: 'Audit ID of the Clearing Certificate to verify', required: true },
+    ],
+  },
+]);
+
+/**
+ * Create an MCP server execution context wrapping CoinGeckoX402Client + SpendLedger.
+ * @param {object} [options]
+ */
+export function createMcpContext(options = {}) {
+  return createAppContext(options);
+}
+
+let defaultCtx = null;
+function ensureContext(ctx) {
+  if (ctx && ctx.client && ctx.ledger) return ctx;
+  if (!defaultCtx) {
+    defaultCtx = createMcpContext({ persistLedger: false });
+  }
+  return defaultCtx;
+}
+
+function makeRpcSuccess(id, result) {
+  return {
+    jsonrpc: '2.0',
+    id,
+    result,
+  };
+}
+
+function makeRpcError(id, code, message, data) {
+  const errObj = { code, message };
+  if (data !== undefined) errObj.data = data;
+  return {
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: errObj,
+  };
+}
+
+function makeToolResult(payload, isError = false, extraMarkdown = '') {
+  const content = [
+    {
+      type: 'text',
+      text: JSON.stringify(payload, null, 2),
+    },
+  ];
+  if (extraMarkdown) {
+    content.push({
+      type: 'text',
+      text: extraMarkdown,
+    });
+  }
+  return {
+    content,
+    structuredContent: payload,
+    isError,
+  };
+}
+
+async function executeToolCall(name, rawArgs, ctx) {
+  const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+
+  if (name === 'audit_solana_token') {
+    const mintOrQuery =
+      args.mintOrQuery ?? args.mint ?? args.query ?? args.token ?? '';
+    const audit = await runFullAudit(
+      {
+        mintOrQuery,
+        orderSizeUsd: args.orderSizeUsd,
+        maxSlippageBps: args.maxSlippageBps,
+        mode: args.mode,
+        fixtureId: args.fixtureId,
+        offline: args.offline,
+      },
+      ctx,
+    );
+    const brief = audit.agentDirective
+      ? { agentDirective: audit.agentDirective, agentSummaryMarkdown: audit.agentSummaryMarkdown }
+      : buildAgentBrief(audit);
+
+    return makeToolResult(
+      {
+        agentDirective: brief.agentDirective,
+        auditId: audit.auditId,
+        auditedAt: audit.auditedAt,
+        mode: audit.mode,
+        verdict: audit.receipt.verdict,
+        riskScore: audit.receipt.riskScore,
+        approvedOrderUsd: audit.receipt.approvedOrderUsd,
+        estimatedLossPreventedUsd: audit.receipt.estimatedLossPreventedUsd,
+        token: audit.receipt.token,
+        heliusForensics: audit.receipt.heliusForensics ?? null,
+        attestation: audit.receipt.attestation ?? null,
+        memo: audit.memo,
+        grounding: audit.grounding,
+        jupiterGuard: audit.jupiterGuard,
+        receipt: audit.receipt,
+        wireEntries: audit.wireEntries,
+        ledgerSummary: audit.ledgerSummary,
+      },
+      false,
+      brief.agentSummaryMarkdown,
+    );
+  }
+
+  if (name === 'scan_trending_solana_pools') {
+    const limit = Math.max(1, Math.min(25, Math.floor(safeNum(args.limit, 8))));
+    const hasMaxRisk =
+      args.maxRiskScore !== undefined &&
+      args.maxRiskScore !== null &&
+      Number.isFinite(Number(args.maxRiskScore));
+    const maxRiskScore = hasMaxRisk
+      ? Math.max(0, Math.min(100, Number(args.maxRiskScore)))
+      : null;
+
+    const trending = await fetchTrendingPools(
+      {
+        mode: args.mode,
+        offline: args.offline,
+        limit: 25,
+      },
+      ctx,
+    );
+
+    let pools = trending.pools;
+    if (maxRiskScore !== null) {
+      pools = pools.filter((p) => safeNum(p.previewRiskScore, 100) <= maxRiskScore);
+    }
+    pools = pools.slice(0, limit);
+
+    return makeToolResult(
+      {
+        mode: trending.mode,
+        fallbackUsed: trending.fallbackUsed,
+        totalFetched: trending.pools.length,
+        maxRiskScore,
+        count: pools.length,
+        pools,
+        wireEntry: trending.wireEntry,
+        fetchedAt: trending.fetchedAt,
+      },
+      false,
+    );
+  }
+
+  if (name === 'search_solana_pools') {
+    const q = String(args.query ?? args.q ?? '').trim();
+    if (!q) {
+      return makeToolResult({ ok: false, error: 'query (non-empty string) is required' }, true);
+    }
+    const res = await fetchSearchPools(
+      {
+        q,
+        limit: args.limit ?? 6,
+        mode: args.mode,
+        offline: args.offline,
+      },
+      ctx,
+    );
+    return makeToolResult(res, false);
+  }
+
+  if (name === 'inspect_spl_contract') {
+    const mintAddress = String(args.mintAddress ?? args.mint ?? '').trim();
+    const fixtureId = args.fixtureId ? String(args.fixtureId).trim() : undefined;
+    if (!mintAddress && !fixtureId) {
+      return makeToolResult({ ok: false, error: 'mintAddress (or fixtureId) is required' }, true);
+    }
+    if (!ctx.helius) {
+      return makeToolResult({ ok: false, error: 'Helius RPC forensics client is not initialized' }, true);
+    }
+    const forensics = await ctx.helius.inspectMint(mintAddress || 'SpecimenMint1111111111111111111111111111111', {
+      fixtureId,
+      offline: Boolean(args.offline),
+    });
+    const honeypotFlags = [];
+    if (forensics.freezeAuthorityActive) honeypotFlags.push('ACTIVE_FREEZE_AUTHORITY');
+    if (forensics.mintAuthorityActive) honeypotFlags.push('ACTIVE_MINT_AUTHORITY');
+    if (forensics.hasPermanentDelegate) honeypotFlags.push('TOKEN_2022_PERMANENT_DELEGATE');
+    if (safeNum(forensics.transferFeeBps, 0) >= 100) honeypotFlags.push(`TRANSFER_FEE_${forensics.transferFeeBps}_BPS`);
+    if (forensics.hasTransferHook) honeypotFlags.push('CUSTOM_TRANSFER_HOOK');
+
+    return makeToolResult(
+      {
+        ok: true,
+        costUsdc: 0,
+        honeypotFlags,
+        contractClean: Boolean(forensics.available && honeypotFlags.length === 0),
+        ...forensics,
+      },
+      false,
+    );
+  }
+
+  if (name === 'simulate_slippage_ladder') {
+    let reserveUsd = safeNum(args.reserveUsd, 0);
+    let auditRef = null;
+    if (reserveUsd <= 0 && typeof args.auditId === 'string' && args.auditId.trim()) {
+      const stored = ctx.ledger.getAudit(args.auditId.trim());
+      reserveUsd = safeNum(stored?.receipt?.primaryPool?.reserveUsd, 0);
+      auditRef = args.auditId.trim();
+    }
+    if (reserveUsd <= 0) {
+      return makeToolResult(
+        { ok: false, error: 'Positive reserveUsd (or valid stored auditId) is required' },
+        true,
+      );
+    }
+    const orderSizeUsd = Math.max(10, roundTo(safeNum(args.orderSizeUsd, 10000), 2));
+    const maxSlippageBps = Math.max(10, Math.min(5000, Math.round(safeNum(args.maxSlippageBps, 150))));
+    const rawSizes =
+      Array.isArray(args.sizesUsd) && args.sizesUsd.length > 0
+        ? args.sizesUsd.map((v) => Math.max(10, roundTo(safeNum(v, 100), 2))).slice(0, 15)
+        : [100, 500, 1000, 2500, 5000, 10000, 25000, 50000];
+
+    const maxSafeClipUsd = computeMaxSafeClipUsd(reserveUsd, maxSlippageBps);
+    const singleOrderImpactBps = computeAmmSlippageBps(orderSizeUsd, reserveUsd);
+    const recommendedChunkUsd = maxSafeClipUsd > 0 ? Math.min(orderSizeUsd, Math.floor(maxSafeClipUsd * 0.9)) : 0;
+    const chunksNeeded =
+      recommendedChunkUsd > 0 ? Math.max(1, Math.ceil(orderSizeUsd / recommendedChunkUsd)) : null;
+
+    const ladder = rawSizes.map((usd) => {
+      const impactBps = computeAmmSlippageBps(usd, reserveUsd);
+      return {
+        orderUsd: usd,
+        impactBps,
+        impactPct: roundTo(impactBps / 100, 2),
+        withinLimit: impactBps <= maxSlippageBps,
+      };
+    });
+
+    return makeToolResult(
+      {
+        ok: true,
+        auditId: auditRef,
+        reserveUsd,
+        orderSizeUsd,
+        maxSlippageBps,
+        singleOrderImpactBps,
+        singleOrderImpactPct: roundTo(singleOrderImpactBps / 100, 2),
+        maxSafeClipUsd,
+        needsTwapSplit: singleOrderImpactBps > maxSlippageBps,
+        recommendedChunkUsd,
+        chunksNeeded,
+        ladder,
+      },
+      false,
+    );
+  }
+
+  if (name === 'compare_solana_candidates') {
+    const list = Array.isArray(args.candidates)
+      ? args.candidates.map((s) => String(s ?? '').trim()).filter(Boolean).slice(0, 5)
+      : [];
+    if (list.length === 0) {
+      return makeToolResult({ ok: false, error: 'candidates (array of 1-5 tokens/fixtures) is required' }, true);
+    }
+
+    const verdictRank = { ALLOW: 0, CAP_SIZE: 1, BLOCK: 2 };
+    const results = [];
+    for (const candidate of list) {
+      const isFixture = FIXTURE_IDS.includes(candidate);
+      try {
+        const audit = await runFullAudit(
+          {
+            mintOrQuery: isFixture ? undefined : candidate,
+            fixtureId: isFixture ? candidate : undefined,
+            orderSizeUsd: args.orderSizeUsd ?? 2500,
+            maxSlippageBps: args.maxSlippageBps ?? 150,
+            mode: args.mode,
+            offline: Boolean(args.offline || isFixture),
+          },
+          ctx,
+        );
+        results.push({
+          candidate,
+          auditId: audit.auditId,
+          symbol: audit.receipt.token?.symbol,
+          verdict: audit.receipt.verdict,
+          riskScore: audit.receipt.riskScore,
+          approvedOrderUsd: audit.receipt.approvedOrderUsd,
+          maxSafeClipUsd: audit.receipt.maxSafeClipUsd,
+          estimatedLossPreventedUsd: audit.receipt.estimatedLossPreventedUsd,
+          heliusClean: audit.receipt.heliusForensics
+            ? !audit.receipt.heliusForensics.freezeAuthorityActive &&
+              !audit.receipt.heliusForensics.hasPermanentDelegate
+            : null,
+          ed25519KeyId: audit.receipt.attestation?.keyId ?? null,
+          primaryReason: audit.receipt.reasons?.[0] ?? '',
+        });
+      } catch (err) {
+        results.push({
+          candidate,
+          error: err instanceof Error ? err.message : String(err),
+          verdict: 'ERROR',
+          riskScore: 100,
+          approvedOrderUsd: 0,
+          maxSafeClipUsd: 0,
+        });
+      }
+    }
+
+    results.sort((a, b) => {
+      const vr = (verdictRank[a.verdict] ?? 3) - (verdictRank[b.verdict] ?? 3);
+      if (vr !== 0) return vr;
+      if (a.riskScore !== b.riskScore) return a.riskScore - b.riskScore;
+      return safeNum(b.maxSafeClipUsd, 0) - safeNum(a.maxSafeClipUsd, 0);
+    });
+
+    const winner = results.find((r) => r.verdict === 'ALLOW' || r.verdict === 'CAP_SIZE') || null;
+    return makeToolResult(
+      {
+        ok: true,
+        evaluatedCount: results.length,
+        recommendedWinner: winner,
+        rankedCandidates: results,
+        budget: ctx.client.budgetGuard.getStatus(),
+      },
+      false,
+    );
+  }
+
+  if (name === 'sweep_trending_alpha') {
+    const maxAudits = Math.max(1, Math.min(5, Math.floor(safeNum(args.maxAudits, 3))));
+    const trending = await fetchTrendingPools(
+      {
+        mode: args.mode,
+        offline: args.offline,
+        limit: 15,
+      },
+      ctx,
+    );
+
+    const hasCap =
+      args.maxPreviewRiskScore !== undefined &&
+      args.maxPreviewRiskScore !== null &&
+      Number.isFinite(Number(args.maxPreviewRiskScore));
+    const maxPreview = hasCap ? Math.max(0, Math.min(100, Number(args.maxPreviewRiskScore))) : null;
+
+    let candidates = trending.pools;
+    if (maxPreview !== null) {
+      candidates = candidates.filter((p) => safeNum(p.previewRiskScore, 100) <= maxPreview);
+    }
+    const selected = candidates.slice(0, maxAudits);
+
+    const safeToTrade = [];
+    const capped = [];
+    const rejectedTraps = [];
+
+    for (const pool of selected) {
+      try {
+        const audit = await runFullAudit(
+          {
+            mintOrQuery: pool.mintAddress || pool.symbol || pool.name,
+            fixtureId: pool.fixtureId || undefined,
+            orderSizeUsd: args.orderSizeUsd ?? 2500,
+            maxSlippageBps: args.maxSlippageBps ?? 150,
+            mode: args.mode,
+            offline: Boolean(args.offline || pool.fixtureId),
+          },
+          ctx,
+        );
+        const item = {
+          auditId: audit.auditId,
+          symbol: audit.receipt.token?.symbol,
+          pool: audit.receipt.primaryPool?.name,
+          verdict: audit.receipt.verdict,
+          riskScore: audit.receipt.riskScore,
+          approvedOrderUsd: audit.receipt.approvedOrderUsd,
+          maxSafeClipUsd: audit.receipt.maxSafeClipUsd,
+          estimatedLossPreventedUsd: audit.receipt.estimatedLossPreventedUsd,
+          ed25519KeyId: audit.receipt.attestation?.keyId ?? null,
+          reason: audit.receipt.reasons?.[0] ?? '',
+        };
+        if (audit.receipt.verdict === 'ALLOW') safeToTrade.push(item);
+        else if (audit.receipt.verdict === 'CAP_SIZE') capped.push(item);
+        else rejectedTraps.push(item);
+      } catch (err) {
+        rejectedTraps.push({
+          symbol: pool.symbol || pool.name,
+          verdict: 'ERROR',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    return makeToolResult(
+      {
+        ok: true,
+        scannedPools: trending.pools.length,
+        auditedCount: selected.length,
+        SAFE_TO_TRADE: safeToTrade,
+        CAPPED: capped,
+        REJECTED_TRAPS: rejectedTraps,
+        budget: ctx.client.budgetGuard.getStatus(),
+        ledgerSummary: ctx.ledger.getSummary(),
+      },
+      false,
+    );
+  }
+
+  if (name === 'get_alpenglow_telemetry') {
+    if (!ctx.helius) {
+      return makeToolResult({ ok: false, error: 'Helius RPC client not initialized' }, true);
+    }
+    const telemetry = await ctx.helius.fetchAlpenglowTelemetry({ offline: Boolean(args.offline) });
+    return makeToolResult({ ok: true, ...telemetry }, false);
+  }
+
+  if (name === 'build_verified_swap_envelope') {
+    const reqId = typeof args.auditId === 'string' && args.auditId.trim() ? args.auditId.trim() : 'latest';
+    const stored =
+      reqId === 'latest'
+        ? (() => {
+            const latest = ctx.ledger.getFullLedger().recentAudits?.[0];
+            return latest ? ctx.ledger.getAudit(latest.auditId) : null;
+          })()
+        : ctx.ledger.getAudit(reqId);
+
+    if (!stored?.receipt) {
+      return makeToolResult({ ok: false, error: `No stored audit found for auditId "${reqId}"` }, true);
+    }
+
+    const envelope =
+      stored.executionEnvelope ||
+      buildSolanaEd25519SwapEnvelope(stored.receipt, stored.jupiterGuard, ctx.attestationKeypair);
+    const curTelemetry = ctx.helius
+      ? await ctx.helius.fetchAlpenglowTelemetry({ offline: Boolean(args.offline || ctx.client.config.offline) })
+      : null;
+    const freshness = checkPassportFreshness(stored.receipt, curTelemetry?.finalizedSlot ?? null);
+
+    return makeToolResult(
+      {
+        ok: true,
+        auditId: stored.auditId || stored.receipt.auditId,
+        freshness,
+        envelope,
+      },
+      false,
+    );
+  }
+
+  if (name === 'verify_memo_grounding') {
+    const memoText = args.memoText;
+    if (typeof memoText !== 'string' || !memoText.trim()) {
+      return makeToolResult(
+        {
+          ok: false,
+          error: 'memoText (non-empty string) is required',
+        },
+        true,
+      );
+    }
+
+    let receipt = null;
+    const rawReceipt = args.receiptJson ?? args.receipt ?? null;
+    if (typeof rawReceipt === 'string' && rawReceipt.trim()) {
+      try {
+        const parsed = JSON.parse(rawReceipt);
+        receipt = parsed?.receipt && parsed.receipt.provenance ? parsed.receipt : parsed;
+      } catch (err) {
+        return makeToolResult(
+          {
+            ok: false,
+            error: `Invalid receiptJson: ${err instanceof Error ? err.message : String(err)}`,
+          },
+          true,
+        );
+      }
+    } else if (rawReceipt && typeof rawReceipt === 'object') {
+      receipt = rawReceipt.receipt && rawReceipt.receipt.provenance ? rawReceipt.receipt : rawReceipt;
+    } else if (typeof args.auditId === 'string' && args.auditId.trim()) {
+      const stored = ctx.ledger.getAudit(args.auditId.trim());
+      receipt = stored?.receipt || stored || null;
+    }
+
+    if (!receipt || typeof receipt !== 'object') {
+      return makeToolResult(
+        {
+          ok: false,
+          error: 'Valid receiptJson (or stored auditId) is required to verify memo grounding',
+        },
+        true,
+      );
+    }
+
+    const report = verifyMemoGrounding(memoText, receipt);
+    return makeToolResult(
+      {
+        ok: true,
+        auditId: receipt.auditId ?? args.auditId ?? null,
+        ...report,
+      },
+      false,
+    );
+  }
+
+  if (name === 'verify_signed_receipt') {
+    let receipt = null;
+    const rawReceipt = args.receiptJson ?? args.receipt ?? null;
+    if (typeof rawReceipt === 'string' && rawReceipt.trim()) {
+      try {
+        const parsed = JSON.parse(rawReceipt);
+        receipt = parsed?.receipt && parsed.receipt.attestation ? parsed.receipt : parsed;
+      } catch (err) {
+        return makeToolResult(
+          {
+            ok: false,
+            error: `Invalid receiptJson: ${err instanceof Error ? err.message : String(err)}`,
+          },
+          true,
+        );
+      }
+    } else if (rawReceipt && typeof rawReceipt === 'object') {
+      receipt = rawReceipt.receipt && rawReceipt.receipt.attestation ? rawReceipt.receipt : rawReceipt;
+    } else if (typeof args.auditId === 'string' && args.auditId.trim()) {
+      const stored = ctx.ledger.getAudit(args.auditId.trim());
+      receipt = stored?.receipt || stored || null;
+    }
+
+    if (!receipt || typeof receipt !== 'object') {
+      return makeToolResult(
+        {
+          ok: false,
+          error: 'Valid receiptJson (or stored auditId) is required to verify Ed25519 receipt signature',
+        },
+        true,
+      );
+    }
+
+    const verification = verifyAuditReceipt(receipt);
+    return makeToolResult(
+      {
+        ok: true,
+        auditId: receipt.auditId ?? args.auditId ?? null,
+        ...verification,
+      },
+      false,
+    );
+  }
+
+  if (name === 'get_x402_spend_ledger') {
+    return makeToolResult(
+      {
+        ok: true,
+        ...ctx.ledger.getFullLedger(),
+        budget: ctx.client.budgetGuard.getStatus(),
+      },
+      false,
+    );
+  }
+
+  return null;
+}
+
+/**
+ * Handle a single MCP JSON-RPC 2.0 message (object or JSON string) in-process.
+ * Returns a JSON-RPC response object, or `null` for notifications (no `id`).
+ *
+ * @param {string|object} rawMessage
+ * @param {ReturnType<typeof createMcpContext>} [ctx]
+ * @returns {Promise<object|null>}
+ */
+export async function handleMcpMessage(rawMessage, ctx) {
+  const activeCtx = ensureContext(ctx);
+
+  let msg = rawMessage;
+  if (typeof rawMessage === 'string') {
+    const trimmed = rawMessage.trim();
+    if (!trimmed) return null;
+    try {
+      msg = JSON.parse(trimmed);
+    } catch {
+      return makeRpcError(null, -32700, 'Parse error: invalid JSON');
+    }
+  }
+
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    return makeRpcError(null, -32600, 'Invalid Request: expected JSON-RPC object');
+  }
+
+  const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== undefined;
+  const id = hasId ? msg.id : null;
+  const method = msg.method;
+
+  if (msg.jsonrpc !== '2.0' || typeof method !== 'string') {
+    if (!hasId) return null;
+    return makeRpcError(id, -32600, 'Invalid Request: jsonrpc "2.0" and method string required');
+  }
+
+  // Notifications carry no `id` and MUST NOT receive a response.
+  if (method === 'notifications/initialized' || method.startsWith('notifications/')) {
+    return null;
+  }
+  if (!hasId) {
+    return null;
+  }
+
+  if (method === 'initialize') {
+    const requestedVersion =
+      typeof msg.params?.protocolVersion === 'string' && msg.params.protocolVersion.trim()
+        ? msg.params.protocolVersion.trim()
+        : MCP_PROTOCOL_VERSION;
+    return makeRpcSuccess(id, {
+      protocolVersion: requestedVersion,
+      capabilities: {
+        tools: {
+          listChanged: false,
+        },
+        resources: {
+          subscribe: false,
+          listChanged: false,
+        },
+        prompts: {
+          listChanged: false,
+        },
+      },
+      serverInfo: MCP_SERVER_INFO,
+    });
+  }
+
+  if (method === 'ping') {
+    return makeRpcSuccess(id, {});
+  }
+
+  if (method === 'prompts/list') {
+    return makeRpcSuccess(id, {
+      prompts: MCP_PROMPTS,
+    });
+  }
+
+  if (method === 'prompts/get') {
+    const promptName = typeof msg.params?.name === 'string' ? msg.params.name.trim() : '';
+    const promptArgs = msg.params?.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
+    if (promptName === 'pre_trade_due_diligence') {
+      const target = promptArgs.mintOrQuery || 'JUP';
+      const size = promptArgs.orderSizeUsd || '5000';
+      const slip = promptArgs.maxSlippageBps || '150';
+      return makeRpcSuccess(id, {
+        description: 'Institutional 4-step Zoll Solana pre-trade clearance workflow.',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Run full Zoll pre-trade due diligence on ${target} for a $${size} USD trade (max slippage ${slip} bps):\n1. Call inspect_spl_contract first for a free Helius SPL/Token-2022 honeypot check.\n2. Call audit_solana_token({ mintOrQuery: "${target}", orderSizeUsd: ${size}, maxSlippageBps: ${slip} }).\n3. Call verify_signed_receipt on the returned certificate to confirm Ed25519 integrity.\n4. Before replying, validate every numeric figure in your summary with verify_memo_grounding and follow agentDirective.recommendedAction strictly.`,
+            },
+          },
+        ],
+      });
+    }
+    if (promptName === 'sweep_solana_trending_safely') {
+      const size = promptArgs.orderSizeUsd || '2500';
+      const maxAudits = promptArgs.maxAudits || '3';
+      return makeRpcSuccess(id, {
+        description: 'Autonomous trending Solana pool sweep within BudgetGuard.',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Call sweep_trending_alpha({ maxAudits: ${maxAudits}, orderSizeUsd: ${size}, maxSlippageBps: 150 }) to screen live trending Solana pools with CoinGecko x402 + Helius RPC. Present SAFE_TO_TRADE, CAPPED, and REJECTED_TRAPS along with ROI spend from get_x402_spend_ledger.`,
+            },
+          },
+        ],
+      });
+    }
+    if (promptName === 'verify_and_execute_handoff') {
+      const auditId = promptArgs.auditId || 'latest';
+      return makeRpcSuccess(id, {
+        description: 'Wallet-signer agent cryptographic handoff verification.',
+        messages: [
+          {
+            role: 'user',
+            content: {
+              type: 'text',
+              text: `Before signing any Jupiter swap for audit ${auditId}:\n1. Call verify_signed_receipt({ auditId: "${auditId}" }) and abort unless valid === true.\n2. Confirm agentDirective.canExecuteSwap === true and cap swap input strictly to approvedOrderUsd and dynamicSlippageBps.\n3. Confirm zero ungrounded claims via verify_memo_grounding.`,
+            },
+          },
+        ],
+      });
+    }
+    return makeRpcError(id, -32602, `Unknown prompt: ${promptName}`);
+  }
+
+  if (method === 'resources/list') {
+    return makeRpcSuccess(id, {
+      resources: MCP_RESOURCES,
+    });
+  }
+
+  if (method === 'resources/read') {
+    const uri = typeof msg.params?.uri === 'string' ? msg.params.uri.trim() : '';
+    if (uri === 'zoll://ledger/summary' || uri === 'alpha-guard://ledger/summary') {
+      const data = {
+        ...activeCtx.ledger.getSummary(),
+        budget: activeCtx.client.budgetGuard.getStatus(),
+      };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://trending/solana' || uri === 'alpha-guard://trending/solana') {
+      const trending = await fetchTrendingPools({ limit: 12 }, activeCtx);
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(trending, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://audit/latest' || uri === 'alpha-guard://audit/latest') {
+      const latest = activeCtx.ledger.getFullLedger().recentAudits?.[0];
+      const stored = latest ? activeCtx.ledger.getAudit(latest.auditId) : null;
+      const data = stored
+        ? {
+            auditId: stored.auditId || stored.receipt?.auditId || stored.summary?.auditId || latest.auditId,
+            ...stored,
+          }
+        : { ok: false, message: 'No audits recorded yet in this session.' };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://alpenglow/telemetry') {
+      const telemetry = activeCtx.helius
+        ? await activeCtx.helius.fetchAlpenglowTelemetry({ offline: activeCtx.client.config.offline })
+        : { available: false };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(telemetry, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://policy/thresholds') {
+      const policy = {
+        schema: CLEARING_CERT_SCHEMA,
+        verdictThresholds: {
+          ALLOW: 'riskScore < 35 AND orderSlippageBps <= maxSlippageBps AND zero hard vetoes',
+          CAP_SIZE: '35 <= riskScore < 70 OR orderSlippageBps > maxSlippageBps (caps input to maxSafeClipUsd)',
+          BLOCK: 'riskScore >= 70 OR any hard safety veto triggered OR approvedOrderUsd < $25',
+        },
+        hardVetoRules: [
+          'Primary pool reserve < $5,000',
+          'CoinGecko community suspicion reports >= 10',
+          'Thin pool (< $20,000) + extreme bot churn (>= 8x)',
+          'Blow-off reversal on thin liquidity (< $30,000)',
+          'Helius RPC: Token-2022 Permanent Delegate on pool < $1,000,000',
+          'Helius RPC: Active SPL Freeze Authority on thin (< $500,000) or high-churn (>= 8x) pool',
+        ],
+        checkWeights: {
+          liquidity_fdv: 0.24,
+          slippage_curve: 0.20,
+          wash_churn: 0.22,
+          momentum_trap: 0.12,
+          pool_divergence: 0.10,
+          community_security: 0.12,
+          helius_spl_authority: 0.16,
+          helius_holder_concentration: 0.12,
+        },
+        ammSlippageFormula: 'impactBps = min(10000, (orderUsd / (reserveUsd / 2 + orderUsd)) * 10000)',
+      };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(policy, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://attestation/pubkey') {
+      const kp = activeCtx.attestationKeypair;
+      const keyDoc = kp
+        ? {
+            schema: CLEARING_CERT_SCHEMA,
+            algorithm: 'Ed25519',
+            keyId: kp.keyId,
+            publicKeySpkiB64: kp.publicKeySpkiB64,
+            publicKeyPem: kp.publicKeyPem,
+          }
+        : { ok: false, message: 'No Ed25519 keypair initialized' };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(keyDoc, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://system/health') {
+      const clientStatus = activeCtx.client.getStatus();
+      const heliusStatus = activeCtx.helius ? activeCtx.helius.getStatus() : { configured: false };
+      const health = {
+        service: 'zoll',
+        coinGeckoMode: clientStatus.effectiveMode,
+        coinGeckoTier: clientStatus.coinGeckoTier,
+        heliusConfigured: heliusStatus.configured,
+        attestationKeyId: activeCtx.attestationKeypair?.keyId ?? null,
+        budget: clientStatus.budget,
+        toolsCount: MCP_TOOLS.length,
+        resourcesCount: MCP_RESOURCES.length,
+        promptsCount: MCP_PROMPTS.length,
+      };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(health, null, 2) }],
+      });
+    }
+    return makeRpcError(id, -32602, `Unknown resource URI: ${uri}`);
+  }
+
+  if (method === 'tools/list') {
+    return makeRpcSuccess(id, {
+      tools: MCP_TOOLS,
+    });
+  }
+
+  if (method === 'tools/call') {
+    const toolName = msg.params?.name;
+    const toolArgs = msg.params?.arguments ?? {};
+    if (typeof toolName !== 'string' || !toolName.trim()) {
+      return makeRpcError(id, -32602, 'Invalid params: tool "name" is required');
+    }
+
+    const known = MCP_TOOLS.some((t) => t.name === toolName);
+    if (!known) {
+      return makeRpcError(id, -32602, `Unknown tool: ${toolName}`);
+    }
+
+    try {
+      const result = await executeToolCall(toolName, toolArgs, activeCtx);
+      return makeRpcSuccess(id, result);
+    } catch (err) {
+      return makeRpcSuccess(
+        id,
+        makeToolResult(
+          {
+            ok: false,
+            code: err?.code || 'TOOL_EXECUTION_ERROR',
+            error: err instanceof Error ? err.message : String(err),
+          },
+          true,
+        ),
+      );
+    }
+  }
+
+  return makeRpcError(id, -32601, `Method not found: ${method}`);
+}
+
+/**
+ * Start the MCP JSON-RPC 2.0 server over stdio (newline-delimited JSON frames).
+ * Never prints diagnostic logs to stdout; stdout is strictly reserved for JSON-RPC.
+ *
+ * @param {object} [options]
+ */
+export function startStdioMcpServer(options = {}) {
+  const ctx = options.appContext ?? createMcpContext(options);
+  const input = options.input ?? process.stdin;
+  const output = options.output ?? process.stdout;
+
+  const rl = readline.createInterface({
+    input,
+    crlfDelay: Infinity,
+  });
+
+  // Serialize message handling so responses never interleave out of order
+  let queue = Promise.resolve();
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    queue = queue
+      .then(async () => {
+        const response = await handleMcpMessage(trimmed, ctx);
+        if (response !== null) {
+          output.write(`${JSON.stringify(response)}\n`);
+        }
+      })
+      .catch((err) => {
+        const fallback = makeRpcError(
+          null,
+          -32603,
+          `Internal error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+        output.write(`${JSON.stringify(fallback)}\n`);
+      });
+  });
+
+  return {
+    ctx,
+    close: () => rl.close(),
+  };
+}
+
+// Direct CLI execution: `node src/mcpServer.mjs`
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(__filename);
+
+if (isMainModule) {
+  startStdioMcpServer();
+}

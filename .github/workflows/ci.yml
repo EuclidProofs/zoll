@@ -1,0 +1,28 @@
+name: Zoll CI — Deterministic Risk, Ed25519, Alpenglow & MCP Suite
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    name: Node 24 Verification & Secret Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Syntax check client & server ESM modules
+        run: |
+          node --check public/app.js
+          for f in src/*.mjs; do node --check "$f"; done
+
+      - name: Run full 16-test deterministic, Ed25519, Alpenglow & MCP suite
+        run: node --test tests/test_guard.mjs

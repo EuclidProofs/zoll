@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Zoll — Solana Pre-Trade Customs &amp; x402 Clearing House</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Instrument+Serif:ital@0;1&family=Space+Grotesk:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="desk-shell">
+    <!-- 1. ARCHITECTURAL MASTHEAD -->
+    <header class="masthead">
+      <div class="masthead-top">
+        <div class="masthead-left">
+          <div class="brand-lockup">
+            <svg class="zoll-mark" viewBox="0 0 64 64" width="46" height="46" role="img" aria-label="Zoll Customs Seal">
+              <rect x="2" y="2" width="60" height="60" fill="var(--paper)" stroke="var(--rule-strong)" stroke-width="2.6" />
+              <rect x="6.5" y="6.5" width="51" height="51" fill="none" stroke="var(--rule-strong)" stroke-width="1" stroke-dasharray="12 2.5" opacity="0.4" />
+              <path d="M16 17 H48 V23 L24.5 41 H48 V47 H16 V41 L39.5 23 H16 Z" fill="var(--ink)" />
+              <rect x="13" y="30.2" width="38" height="3.6" fill="var(--vermilion)" />
+              <rect x="49.5" y="10.5" width="4.5" height="4.5" fill="var(--vermilion)" />
+            </svg>
+            <div class="brand-copy">
+              <div class="reg-mark mono" aria-hidden="true">
+                <span class="crosshair">+</span>
+                <span>FORM 402-SOL</span>
+                <span class="sep">/</span>
+                <span>ZOLL CLEARING BUREAU</span>
+                <span class="sep">/</span>
+                <span>COINGECKO x402 + HELIUS</span>
+              </div>
+              <div class="masthead-title-line">
+                <h1>Zoll</h1>
+                <span class="brand-edition mono">402</span>
+                <span class="masthead-tagline">Solana Pre-Trade Customs &amp; Cryptographic Clearing House</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="masthead-controls">
+          <div class="hardware-readout" id="budgetPill" title="Hard BudgetGuard USDC spending caps">
+            <span class="hw-label mono">BUDGET CAP</span>
+            <span class="hw-val mono" id="budgetDisplay">$0.000 / $0.500</span>
+          </div>
+
+          <div class="hardware-readout mode-readout" id="activeModePill">
+            <span class="dot dot-emerald" id="modeStatusDot"></span>
+            <span class="hw-val mono" id="activeModeLabel">Detecting mode…</span>
+          </div>
+
+          <div class="hardware-readout" id="heliusStatusPill" title="Helius Solana Mainnet RPC SPL Mint/Freeze & Holder Forensics">
+            <span class="dot dot-amber" id="heliusStatusDot"></span>
+            <span class="hw-val mono" id="heliusStatusLabel">HELIUS: CHECKING</span>
+          </div>
+
+          <div class="hardware-readout" id="alpenglowStatusPill" title="Live Solana Mainnet Alpenglow (SIMD-0326 Votor) Finality Telemetry">
+            <span class="dot dot-emerald" id="alpenglowStatusDot"></span>
+            <span class="hw-val mono" id="alpenglowStatusLabel">VOTOR: SYNCING</span>
+          </div>
+
+          <label class="mode-select-wrap" for="modeSelect">
+            <span class="sr-only">Execution Mode</span>
+            <select id="modeSelect" class="select-control mono" aria-label="Execution Mode">
+              <option value="auto">MODE: AUTO</option>
+              <option value="x402">MODE: LIVE x402 USDC</option>
+              <option value="api_key">MODE: CG KEY + 402 PROBE</option>
+              <option value="public_hybrid">MODE: PUBLIC HYBRID</option>
+              <option value="fixture">MODE: OFFLINE SPECIMEN</option>
+            </select>
+          </label>
+
+          <button type="button" id="headerMcpBtn" class="btn btn-cobalt btn-mini mono" title="Inspect live MCP Agent JSON-RPC payload, tools, and config">
+            MCP AGENT ↗
+          </button>
+
+          <button type="button" id="themeToggleBtn" class="theme-switch mono" title="Switch between Archival Paper and Carbon Film">
+            <span class="switch-opt active" data-theme-label="paper">PAPER</span>
+            <span class="switch-divider">/</span>
+            <span class="switch-opt" data-theme-label="carbon">CARBON</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- INLINE TABULAR COST-OF-INTELLIGENCE LEDGER BAR (NO GENERIC KPI CARDS) -->
+      <section class="ledger-ribbon" aria-label="Cost-of-Intelligence ROI Metrics">
+        <div class="ribbon-cell">
+          <span class="ribbon-k mono">01 · x402 SPEND (USDC)</span>
+          <span class="ribbon-v mono" id="kpiSpend">$0.000</span>
+          <span class="ribbon-s mono" id="kpiSpendSub">0 calls · $0.005/call</span>
+        </div>
+        <div class="ribbon-cell">
+          <span class="ribbon-k mono">02 · AUDITS STAMPED</span>
+          <span class="ribbon-v mono" id="kpiAudits">0</span>
+          <span class="ribbon-s mono" id="kpiAuditsSub">0 ALLOW · 0 CAP · 0 BLOCK</span>
+        </div>
+        <div class="ribbon-cell ribbon-vermilion">
+          <span class="ribbon-k mono">03 · TRAPS REJECTED</span>
+          <span class="ribbon-v mono" id="kpiBlocked">0</span>
+          <span class="ribbon-s mono" id="kpiBlockedSub">Hard pre-trade refusals</span>
+        </div>
+        <div class="ribbon-cell ribbon-forest">
+          <span class="ribbon-k mono">04 · EST. LOSS PREVENTED</span>
+          <span class="ribbon-v mono" id="kpiLossPrevented">$0</span>
+          <span class="ribbon-s mono" id="kpiRoiSub">ROI multiple: &mdash;</span>
+        </div>
+        <div class="ribbon-cell ribbon-grounding" id="kpiGroundingCard">
+          <span class="ribbon-k mono">05 · POLYGRAPH SCORE</span>
+          <span class="ribbon-v mono" id="kpiGrounding">100%</span>
+          <span class="ribbon-s mono" id="kpiGroundingSub">Zero ungrounded claims</span>
+        </div>
+      </section>
+    </header>
+
+    <!-- 1b. POINT YOUR AGENT HERE (LIVE MCP HTTP + llms.txt + STDIO ENDPOINTS) -->
+    <section class="agent-connect-strip" aria-labelledby="agentConnectHeading">
+      <div class="agent-connect-head">
+        <div class="agent-connect-title-wrap">
+          <span class="agent-connect-mark mono" aria-hidden="true">+</span>
+          <h2 id="agentConnectHeading" class="mono">POINT YOUR AGENT HERE</h2>
+          <span class="badge mono badge-protocol" id="mcpPingBadge">12 MCP TOOLS · 7 RESOURCES · 3 PROMPTS</span>
+        </div>
+        <div class="agent-connect-actions">
+          <button type="button" id="pingMcpBtn" class="btn btn-mini mono">PING /mcp</button>
+          <button type="button" id="copyMcpConfigBtn" class="btn btn-cobalt btn-mini mono">COPY MCP JSON</button>
+          <button type="button" id="copyCurlBtn" class="btn btn-mini mono">COPY CURL</button>
+        </div>
+      </div>
+
+      <div class="agent-connect-grid mono">
+        <div class="connect-cell">
+          <span class="connect-k">MCP HTTP ENDPOINT (JSON-RPC 2.0)</span>
+          <div class="connect-v-row">
+            <code id="agentMcpUrl" class="connect-code">http://127.0.0.1:4020/mcp</code>
+            <button type="button" id="copyMcpUrlBtn" class="btn btn-mini mono">COPY</button>
+          </div>
+        </div>
+
+        <div class="connect-cell">
+          <span class="connect-k">AGENT DISCOVERY MANIFEST</span>
+          <div class="connect-v-row">
+            <a id="agentLlmsLink" class="connect-code connect-link" href="/llms.txt" target="_blank" rel="noopener">http://127.0.0.1:4020/llms.txt</a>
+            <button type="button" id="copyLlmsUrlBtn" class="btn btn-mini mono">COPY</button>
+          </div>
+        </div>
+
+        <div class="connect-cell">
+          <span class="connect-k">LOCAL STDIO MCP · REST AUDIT</span>
+          <div class="connect-v-row">
+            <code id="agentStdioCmd" class="connect-code">node src/mcpServer.mjs · POST /api/audit</code>
+            <button type="button" id="copyStdioBtn" class="btn btn-mini mono">COPY</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. DISPATCH & SPECIMEN COMMAND STRIP -->
+    <section class="dispatch-strip" aria-labelledby="launcherHeading">
+      <h2 id="launcherHeading" class="sr-only">Pre-Trade Risk Audit Launcher</h2>
+      <form id="auditForm" class="dispatch-form">
+        <div class="dispatch-query">
+          <label for="queryInput" class="dispatch-label mono">INSTRUMENT / MINT</label>
+          <div class="query-input-group">
+            <input
+              id="queryInput"
+              type="text"
+              class="text-input mono"
+              placeholder="Solana mint, ticker, or pool (e.g. JUP, BONK, Warren)…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" id="searchPoolsBtn" class="btn btn-ink-outline mono">FIND</button>
+          </div>
+          <div id="searchResultsBox" class="search-dropdown hidden" role="listbox" aria-label="Pool search results"></div>
+        </div>
+
+        <div class="dispatch-param">
+          <label for="orderSizeInput" class="dispatch-label mono">ORDER CLIP (USD)</label>
+          <div class="param-inline">
+            <div class="input-prefix-wrap">
+              <span class="input-prefix mono">$</span>
+              <input
+                id="orderSizeInput"
+                type="number"
+                class="text-input mono"
+                min="50"
+                max="1000000"
+                step="50"
+                value="10000"
+              />
+            </div>
+            <div class="seg-group" role="group" aria-label="Quick order size presets">
+              <button type="button" class="chip size-chip mono" data-size="500">500</button>
+              <button type="button" class="chip size-chip mono" data-size="2500">2.5K</button>
+              <button type="button" class="chip size-chip mono active" data-size="10000">10K</button>
+              <button type="button" class="chip size-chip mono" data-size="50000">50K</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="dispatch-param">
+          <label for="slippageInput" class="dispatch-label mono">MAX SLIPPAGE</label>
+          <div class="param-inline">
+            <div class="input-suffix-wrap">
+              <input
+                id="slippageInput"
+                type="number"
+                class="text-input mono"
+                min="0.5"
+                max="5"
+                step="0.1"
+                value="1.5"
+              />
+              <span class="input-suffix mono">%</span>
+            </div>
+            <div class="seg-group" role="group" aria-label="Quick slippage presets">
+              <button type="button" class="chip slip-chip mono" data-slip="0.5">0.5</button>
+              <button type="button" class="chip slip-chip mono active" data-slip="1.5">1.5</button>
+              <button type="button" class="chip slip-chip mono" data-slip="3">3.0</button>
+              <button type="button" class="chip slip-chip mono" data-slip="5">5.0</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="dispatch-cta">
+          <button type="submit" id="runAuditBtn" class="btn btn-vermilion mono">
+            <span class="btn-spinner hidden" id="auditSpinner" aria-hidden="true"></span>
+            <span id="runAuditBtnLabel">STAMP AUDIT · $0.015</span>
+          </button>
+        </div>
+      </form>
+
+      <div class="specimen-bar" role="group" aria-label="One-click comparison fixtures">
+        <span class="specimen-label mono">CALIBRATION SPECIMENS:</span>
+        <button type="button" class="btn btn-specimen fixture-allow mono" data-fixture="healthy_liquid">
+          [01] HEALTHY · ALLOW
+        </button>
+        <button type="button" class="btn btn-specimen fixture-cap mono" data-fixture="medium_cap_size">
+          [02] MID-CAP · CAP_SIZE
+        </button>
+        <button type="button" class="btn btn-specimen fixture-block mono" data-fixture="rug_wash_trap">
+          [03] WASH TRAP · BLOCK
+        </button>
+        <span class="specimen-note mono">3 endpoints · SHA-256 bound · zero LLM math</span>
+      </div>
+
+      <div id="auditErrorBanner" class="inline-alert inline-alert-error hidden mono" role="alert"></div>
+    </section>
+
+    <!-- 3. ASYMMETRIC 3-COLUMN CLEARING DESK -->
+    <main class="clearing-desk">
+      <!-- LEFT RAIL: LIVE SOLANA TAPE (ZERO HORIZONTAL OVERFLOW) -->
+      <aside class="rail-left" aria-labelledby="scannerHeading">
+        <div class="section-bar">
+          <div>
+            <h2 id="scannerHeading">LIVE SOLANA TAPE</h2>
+            <span class="section-sub mono" id="trendingSourceMeta">Loading CoinGecko trending pools…</span>
+          </div>
+          <button type="button" id="refreshTrendingBtn" class="btn btn-mini mono">SYNC</button>
+        </div>
+
+        <div class="tape-head mono">
+          <span>POOL / VENUE</span>
+          <span class="num">LIQ / CHURN</span>
+          <span class="action-col">RUN</span>
+        </div>
+
+        <div class="tape-scroll">
+          <table class="tape-table" id="trendingTable">
+            <tbody id="trendingTbody">
+              <tr>
+                <td colspan="3" class="table-empty mono">Fetching live Solana pools…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </aside>
+
+      <!-- CENTER STAGE: PERFORATED CRYPTOGRAPHIC CLEARING SLIP -->
+      <section id="auditResultsSection" class="center-stage">
+        <article class="clearing-slip" id="verdictHero" aria-live="polite">
+          <div class="slip-perforation slip-perf-top" aria-hidden="true"></div>
+
+          <!-- SLIP HEADER + RUBBER INK STAMP -->
+          <div class="slip-header">
+            <div class="slip-identity">
+              <div class="slip-serial mono">
+                <span>CLEARING CERTIFICATE</span>
+                <span class="sep">//</span>
+                <span id="auditIdTag">AWAITING DISPATCH</span>
+              </div>
+              <h2 class="slip-token-title" id="verdictTokenTitle">Select a Solana pool or specimen</h2>
+              <div class="slip-token-meta mono" id="verdictTokenMeta">
+                Mint: &mdash; · Pool: &mdash; · DEX: &mdash;
+              </div>
+              <p class="slip-rationale" id="verdictRationale">
+                Every risk check is deterministically computed from SHA-256 hashed CoinGecko payloads. Click any cobalt figure below to inspect its cryptographic provenance.
+              </p>
+            </div>
+
+            <div class="slip-stamp-col">
+              <div class="rubber-stamp" id="rubberStampWrap">
+                <div class="stamp-kicker mono">CUSTOMS VERDICT</div>
+                <div class="verdict-badge mono" id="verdictBadge">READY</div>
+              </div>
+              <button type="button" id="stampEnvelopeBtn" class="btn btn-mini mono stamp-envelope-btn" disabled title="Inspect Slot-Bound Ed25519 Passport & Solana Ed25519SigVerify Precompile Envelope">
+                TX ENVELOPE ↗
+              </button>
+            </div>
+          </div>
+
+          <!-- HARDWARE SEGMENTED RISK METER + CLEARING FIGURES + JUPITER AUTHORIZATION -->
+          <div class="slip-metrics-band">
+            <div class="risk-meter-block">
+              <div class="meter-top">
+                <span class="meter-label mono">COMPOSITE RISK INDEX</span>
+                <span class="meter-score-wrap">
+                  <span class="serif-score" id="riskGaugeScore">--</span>
+                  <span class="score-denom mono">/100</span>
+                </span>
+              </div>
+              <!-- 20-segment Braun/Teenage Engineering hardware bar -->
+              <div class="led-meter" id="riskMeterSegments" aria-label="Composite Risk Score Meter">
+                <span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span>
+                <span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span>
+                <span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span>
+                <span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span><span class="led-seg"></span>
+              </div>
+              <svg class="sr-only" id="riskGaugeSvg" viewBox="0 0 180 110" width="1" height="1" aria-hidden="true">
+                <path id="riskGaugeArc" d="M 20 94 A 70 70 0 0 1 160 94" stroke-dasharray="220" stroke-dashoffset="220" />
+              </svg>
+              <div class="clip-ledger mono">
+                <div class="clip-row"><span>REQUESTED</span><strong id="heroRequestedUsd">&mdash;</strong></div>
+                <div class="clip-row"><span>APPROVED</span><strong id="heroApprovedUsd">&mdash;</strong></div>
+                <div class="clip-row"><span>SAFE CLIP</span><strong id="heroMaxSafeClip">&mdash;</strong></div>
+              </div>
+            </div>
+
+            <div class="jupiter-auth-block" id="jupiterGuardBox">
+              <div class="jupiter-bar">
+                <span class="mono jup-kicker">JUPITER EXECUTION GATE</span>
+                <span class="badge mono" id="jupiterStatusBadge">STANDBY</span>
+              </div>
+              <div class="jupiter-body" id="jupiterGuardBody">
+                <p class="muted-sm">Swap routing remains locked until deterministic clearance is stamped.</p>
+              </div>
+              <div class="blink-preview hidden" id="blinkPreviewCard">
+                <div class="blink-header">
+                  <span class="mono blink-tag">SOLANA BLINK ACTION</span>
+                  <span class="mono muted-xs" id="blinkSlippageTag"></span>
+                </div>
+                <div class="blink-title" id="blinkTitle"></div>
+                <div class="blink-desc" id="blinkDesc"></div>
+                <div class="blink-footer">
+                  <code class="blink-url mono" id="blinkUrl"></code>
+                  <span class="blink-cta mono" id="blinkCta">Guarded Swap</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 8-CHECK DETERMINISTIC SPECIFICATION MATRIX (COINGECKO + HELIUS) -->
+          <div class="slip-section">
+            <div class="slip-sec-head">
+              <div>
+                <h3 id="riskMatrixHeading">DETERMINISTIC SPECIFICATION MATRIX (8 CHECKS)</h3>
+                <span class="section-sub mono">CoinGecko x402 market microstructure + Helius Solana RPC forensics · click any cobalt figure for SHA-256 proof</span>
+              </div>
+              <span class="mono proof-count-tag" id="provenanceCountTag">0 PROVED METRICS</span>
+            </div>
+            <div class="risk-cards-grid" id="riskCardsGrid">
+              <div class="empty-state mono">Dispatch an audit to populate the 6-check Solana risk specification.</div>
+            </div>
+          </div>
+
+          <!-- TECHNICAL BLUEPRINT SLIPPAGE PLOT -->
+          <div class="slip-section">
+            <div class="slip-sec-head">
+              <div>
+                <h3 id="slippageHeading">AMM DEPTH &amp; LIVE JUPITER SLIPPAGE BLUEPRINT</h3>
+                <span class="section-sub mono">$100 &ndash; $50,000 log-depth: theoretical x&middot;y=k (blue) vs live Jupiter multi-pool route (green dashed)</span>
+              </div>
+              <span class="mono badge" id="slippageLimitTag">LIMIT: 1.50%</span>
+            </div>
+
+            <div class="blueprint-wrap" id="slippageChartWrap">
+              <svg id="slippageSvg" viewBox="0 0 540 215" class="slippage-svg" role="img" aria-label="Slippage Impact Curve"></svg>
+            </div>
+
+            <div class="ladder-table-wrap mono" id="slippageLadderTable"></div>
+
+            <div class="slippage-stats-strip mono" id="slippageStatsStrip">
+              <div class="mini-stat"><span>ORDER IMPACT</span><strong id="statOrderImpact">&mdash;</strong></div>
+              <div class="mini-stat"><span>MAX SAFE CLIP</span><strong id="statMaxClip">&mdash;</strong></div>
+              <div class="mini-stat"><span>$10K IMPACT</span><strong id="stat10kImpact">&mdash;</strong></div>
+              <div class="mini-stat"><span>$50K IMPACT</span><strong id="stat50kImpact">&mdash;</strong></div>
+            </div>
+          </div>
+
+          <!-- ED25519 CRYPTOGRAPHIC CLEARING SEAL & AGENT MCP VIEW -->
+          <div class="slip-section slip-section-last seal-band" id="ed25519SealBand">
+            <div class="seal-top">
+              <div>
+                <h3 class="seal-heading">ED25519 CRYPTOGRAPHIC CLEARING SEAL</h3>
+                <span class="section-sub mono" id="sealMetaLine">Awaiting signed clearing certificate…</span>
+              </div>
+              <span class="badge mono" id="sealStatusBadge">UNSIGNED</span>
+            </div>
+
+            <div class="seal-digests mono" id="sealDigestsGrid">
+              <div class="seal-kv"><span>KEY ID</span><strong id="sealKeyId">&mdash;</strong></div>
+              <div class="seal-kv"><span>RECEIPT SHA-256</span><strong id="sealReceiptHash">&mdash;</strong></div>
+              <div class="seal-kv"><span>ED25519 SIG</span><strong id="sealSigPreview">&mdash;</strong></div>
+            </div>
+
+            <div class="seal-actions">
+              <button type="button" id="verifySealBtn" class="btn btn-mini mono" disabled>VERIFY ED25519 SEAL</button>
+              <button type="button" id="tamperSealBtn" class="btn btn-vermilion-outline btn-mini mono" disabled>TAMPER RECEIPT</button>
+              <button type="button" id="openEnvelopeBtn" class="btn btn-mini mono" disabled>SOLANA TX ENVELOPE ↗</button>
+              <button type="button" id="openAgentMcpBtn" class="btn btn-cobalt btn-mini mono" disabled>AGENT MCP VIEW ↗</button>
+            </div>
+            <div id="sealVerifyNote" class="seal-note mono hidden"></div>
+          </div>
+
+          <div class="slip-perforation slip-perf-bottom" aria-hidden="true"></div>
+        </article>
+      </section>
+
+      <!-- RIGHT RAIL: HALLUCINATION POLYGRAPH + PROVENANCE + x402 WIRE TAPE -->
+      <aside class="rail-right">
+        <!-- HALLUCINATION POLYGRAPH -->
+        <section class="desk-module polygraph-module" aria-labelledby="memoHeading">
+          <div class="section-bar">
+            <div>
+              <h2 id="memoHeading">HALLUCINATION POLYGRAPH</h2>
+              <span class="section-sub mono">Every number checked against CoinGecko SHA-256</span>
+            </div>
+            <span class="badge mono badge-allow" id="groundingGateBadge">STANDBY</span>
+          </div>
+
+          <div class="memo-verified-view mono" id="memoHighlightedView">
+            <span class="muted-sm">Run an audit to inspect a 100% provenance-bound memo.</span>
+          </div>
+
+          <div class="stress-test-box">
+            <div class="stress-header">
+              <label for="memoTextarea" class="stress-label mono">FORGERY STRESS-TEST</label>
+              <div class="stress-actions">
+                <button type="button" id="injectFakeBtn" class="btn btn-vermilion-outline btn-mini mono" disabled>
+                  TAMPER NUMBER
+                </button>
+                <button type="button" id="resetMemoBtn" class="btn btn-mini mono" disabled>
+                  RESET
+                </button>
+                <button type="button" id="verifyMemoBtn" class="btn btn-cobalt btn-mini mono" disabled>
+                  VERIFY
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="memoTextarea"
+              class="memo-textarea mono"
+              rows="4"
+              placeholder="Modify any figure or click TAMPER NUMBER to test deterministic hallucination rejection…"
+            ></textarea>
+          </div>
+
+          <div class="claims-summary-bar mono" id="claimsSummaryBar">Claims audit: &mdash;</div>
+          <div class="claims-list" id="claimsList"></div>
+        </section>
+
+        <!-- PINNED FORENSIC PROOF INSPECTOR -->
+        <section class="desk-module provenance-module" aria-labelledby="provenanceHeading">
+          <div class="section-bar">
+            <div>
+              <h2 id="provenanceHeading">FORENSIC PROOF INSPECTOR</h2>
+              <span class="section-sub mono">JSON pointer · SHA-256 digest · x402 trace</span>
+            </div>
+            <button type="button" id="openDrawerBtn" class="btn btn-mini mono" disabled>DOSSIER ↗</button>
+          </div>
+
+          <div id="provenanceInlineBody" class="provenance-body">
+            <div class="empty-state mono">
+              Click any underlined metric on the Clearing Slip to verify its raw CoinGecko JSON pointer and SHA-256 digest.
+            </div>
+          </div>
+
+          <div class="provenance-pills-index">
+            <div class="index-label mono">ALL PROVED METRICS</div>
+            <div class="metric-pill-cloud" id="provenancePillCloud"></div>
+          </div>
+        </section>
+
+        <!-- x402 POSTAGE METER & WIRE TAPE -->
+        <section class="desk-module wire-module" aria-labelledby="wireHeading">
+          <div class="section-bar">
+            <div>
+              <h2 id="wireHeading">x402 TOLLGATE WIRE TAPE</h2>
+              <span class="section-sub mono" id="wireSummaryTag">0 wire exchanges</span>
+            </div>
+            <button type="button" id="clearWireBtn" class="btn btn-mini mono">CLEAR</button>
+          </div>
+
+          <div class="wire-terminal" id="wireTerminal" role="log" aria-live="polite">
+            <div class="wire-empty mono">Awaiting HTTP 402 Solana USDC exchange…</div>
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <!-- SLIDE-OVER FORENSIC PROOF DOSSIER -->
+  <div id="provenanceDrawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside
+    id="provenanceDrawer"
+    class="provenance-drawer"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="drawerTitle"
+    aria-hidden="true"
+  >
+    <div class="drawer-header">
+      <div>
+        <span class="mono drawer-kicker">CRYPTOGRAPHIC PROVENANCE DOSSIER</span>
+        <h3 id="drawerTitle">Metric Provenance Proof</h3>
+      </div>
+      <button type="button" id="closeDrawerBtn" class="btn btn-mini mono" aria-label="Close provenance drawer">
+        CLOSE [ESC]
+      </button>
+    </div>
+    <div id="drawerContent" class="drawer-content"></div>
+  </aside>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

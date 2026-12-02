@@ -1,0 +1,30 @@
+{
+  "name": "zoll-402",
+  "version": "1.0.0",
+  "description": "Zoll — Cryptographic Solana pre-trade customs & x402 clearing house with CoinGecko + Helius 8-check forensics, Ed25519 Clearing Certificates, Hallucination Polygraph, and Jupiter swap guard.",
+  "type": "module",
+  "main": "src/server.mjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "mcp": "node src/mcpServer.mjs",
+    "test": "node --test tests/test_guard.mjs"
+  },
+  "optionalDependencies": {
+    "@solana/kit": "^2.1.1",
+    "@x402/fetch": "^2.0.0",
+    "@x402/svm": "^2.0.0"
+  },
+  "keywords": [
+    "solana",
+    "x402",
+    "coingecko",
+    "ai-agents",
+    "mcp",
+    "jupiter",
+    "defi-risk"
+  ],
+  "license": "MIT"
+}

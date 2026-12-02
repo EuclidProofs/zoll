@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Zoll — Cryptographic Pre-Trade Customs Seal">
+  <rect x="2" y="2" width="60" height="60" fill="#fffdf8" stroke="#111111" stroke-width="2.5" />
+  <rect x="6.5" y="6.5" width="51" height="51" fill="none" stroke="#111111" stroke-width="1" stroke-dasharray="12 2.5" opacity="0.45" />
+  <!-- Architectural geometric Z -->
+  <path d="M16 17 H48 V23 L24.5 41 H48 V47 H16 V41 L39.5 23 H16 Z" fill="#111111" />
+  <!-- Signal Vermilion Customs Clearance Strike & Registration Pip -->
+  <rect x="13" y="30.2" width="38" height="3.6" fill="#e03100" />
+  <rect x="49.5" y="10.5" width="4.5" height="4.5" fill="#e03100" />
+</svg>
