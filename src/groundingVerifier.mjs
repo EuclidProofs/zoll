@@ -91,20 +91,22 @@ function preprocessMemoText(text) {
     maskRange(chars, m.index, m.index + m[0].length);
   }
 
-  // 5. Mask timeframe tokens (5m, 15m, 30m, 1h, 4h, 6h, 12h, 24h) UNLESS immediately followed by a [metric_key] citation
+  // 5. Mask bare timeframe tokens (5m, 15m, 30m, 1h, 4h, 6h, 12h, 24h) UNLESS
+  //    immediately followed by a [metric_key] citation or currency token ($, USD, USDC)
   for (const m of text.matchAll(/(?<![\d$.+-])\b(?:24h|12h|6h|4h|1h|30m|15m|5m)\b/gi)) {
     const after = text.slice(m.index + m[0].length);
-    const hasCitation = /^\s*\[[a-z][a-z0-9_]*\]/i.test(after);
-    if (!hasCitation) {
+    const hasCitation = /^[\s*_`)\]"']*\[[a-z][a-z0-9_]*\]/i.test(after);
+    const hasCurrency = /^[ \t]*(?:\$|USD\b|USDC\b)/i.test(after);
+    if (!hasCitation && !hasCurrency) {
       maskRange(chars, m.index, m.index + m[0].length);
     }
   }
 
-  // 6. Mask ordinals (1st, 2nd, 3rd, 4th) and line-start numbered list bullets ("1. ", "2) ")
-  for (const m of text.matchAll(/\b\d+(?:st|nd|rd|th)\b/gi)) {
+  // 6. Mask ordinals (1st..100th) and line-start 1-2 digit numbered list bullets ("1. ", "20) ")
+  for (const m of text.matchAll(/\b(?:100|[1-9]\d?)(?:st|nd|rd|th)\b/gi)) {
     maskRange(chars, m.index, m.index + m[0].length);
   }
-  for (const m of text.matchAll(/(?:^|\n)\s*\d+[.)]\s+/g)) {
+  for (const m of text.matchAll(/^[ \t]*(?:[1-9]|1\d|20)[.)][ \t]+/gm)) {
     maskRange(chars, m.index, m.index + m[0].length);
   }
 
@@ -116,8 +118,8 @@ function preprocessMemoText(text) {
 
 function findFollowingCitation(originalText, matchEnd, citationByStart) {
   const tail = originalText.slice(matchEnd);
-  const wsMatch = tail.match(/^\s*/);
-  const citOffset = matchEnd + (wsMatch ? wsMatch[0].length : 0);
+  const skipMatch = tail.match(/^[\s*_`)\]"']*/);
+  const citOffset = matchEnd + (skipMatch ? skipMatch[0].length : 0);
   return citationByStart.get(citOffset) ?? null;
 }
 
@@ -137,6 +139,9 @@ function valuesMatch(parsedValue, entry, { hasScaleSuffix = false } = {}) {
   if (!Number.isFinite(expected) || !Number.isFinite(parsedValue)) return false;
 
   const diff = Math.abs(parsedValue - expected);
+  if (expected === 0) {
+    return diff <= 1e-9;
+  }
   const unit = entry.unit ?? '';
 
   if (unit === 'count' || unit === 'score') {
@@ -157,6 +162,9 @@ function valuesMatch(parsedValue, entry, { hasScaleSuffix = false } = {}) {
   }
 
   if (unit === 'bps') {
+    if (Math.abs(expected) < 1) {
+      return diff <= 0.051;
+    }
     return diff <= 0.51;
   }
 
@@ -165,8 +173,18 @@ function valuesMatch(parsedValue, entry, { hasScaleSuffix = false } = {}) {
   }
 
   // pct, ratio, etc.
+  if (Math.abs(expected) < 0.1) {
+    return diff <= 0.0051;
+  }
   return diff <= 0.051;
 }
+
+const WORD_SCALE_MULTIPLIERS = Object.freeze({
+  thousand: 1e3,
+  million: 1e6,
+  billion: 1e9,
+  trillion: 1e12,
+});
 
 /**
  * Verify EVERY numeric claim in `memoText` against `receipt.provenance`.
@@ -175,14 +193,16 @@ function valuesMatch(parsedValue, entry, { hasScaleSuffix = false } = {}) {
  * @param {import('./types.mjs').AuditReceipt} receipt
  */
 export function verifyMemoGrounding(memoText, receipt) {
-  const text = String(memoText ?? '');
+  // Normalize Unicode minus (\u2212) and en-dash (\u2013) before digits/currency to ASCII '-'
+  const text = String(memoText ?? '').replace(/[\u2212\u2013](?=[ \t]*\$?[ \t]*\d)/g, '-');
   const provenance = receipt?.provenance ?? {};
   const entries = Object.values(provenance);
   const { masked, citationByStart } = preprocessMemoText(text);
 
-  // Match signed/unsigned currency, comma-formatted numbers, decimals, and optional suffixes
+  // Match signed/unsigned currency, comma-formatted numbers, decimals, scientific notation,
+  // word/letter scale multipliers, and unit suffixes
   const claimRe =
-    /(?<![A-Za-z0-9_])([+-]?\$\s*|\$[+-]?|[+-])?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:\s*(?:([KMBT])(?![A-Za-z])|(%)|(bps)\b|(x)(?![A-Za-z])|(hours|hrs|h)(?![A-Za-z])|(\/100)\b|(USDC|USD)\b))?/gi;
+    /(?<![A-Za-z0-9_])([+-]?(?:\$|USDC|USD)[ \t]*|(?:\$|USDC|USD)[+-]?|[+-])?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?(?:[ \t]*(?:(thousand|million|billion|trillion)\b|([KMBT])(?![A-Za-z])))?(?:[ \t]*(?:(%)|(bps)\b|(x)(?![A-Za-z])|(hours|hrs|h)(?![A-Za-z])|(\/100)\b|(USDC|USD)\b))?/gi;
 
   const claims = [];
 
@@ -191,44 +211,69 @@ export function verifyMemoGrounding(memoText, receipt) {
     const prefix = (m[1] ?? '').trim();
     const intPart = m[2];
     const fracPart = m[3];
-    const scaleSuffix = m[4] ? m[4].toUpperCase() : '';
-    const pctSuffix = m[5] ?? '';
-    const bpsSuffix = m[6] ?? '';
-    const ratioSuffix = m[7] ?? '';
-    const hourSuffix = m[8] ?? '';
-    const scoreSuffix = m[9] ?? '';
-    const usdSuffix = m[10] ?? '';
+    const expPart = m[4];
+    const wordScale = m[5] ? m[5].toLowerCase() : '';
+    const letterScale = m[6] ? m[6].toUpperCase() : '';
+    const pctSuffix = m[7] ?? '';
+    const bpsSuffix = m[8] ?? '';
+    const ratioSuffix = m[9] ?? '';
+    const hourSuffix = m[10] ?? '';
+    const scoreSuffix = m[11] ?? '';
+    const usdSuffix = m[12] ?? '';
 
     const matchEnd = m.index + m[0].length;
     const citedKey = findFollowingCitation(text, matchEnd, citationByStart);
 
     // Determine sign & numeric magnitude
     const isNegative = prefix.includes('-');
-    const numStr = `${intPart.replace(/,/g, '')}${fracPart !== undefined ? `.${fracPart}` : ''}`;
+    const numStr = `${intPart.replace(/,/g, '')}${fracPart !== undefined ? `.${fracPart}` : ''}${expPart !== undefined ? `e${expPart}` : ''}`;
     let parsed = Number(numStr);
-    if (!Number.isFinite(parsed)) continue;
-    if (isNegative) parsed = -parsed;
+    if (isNegative && Number.isFinite(parsed)) parsed = -parsed;
 
-    const hasScaleSuffix = Boolean(scaleSuffix);
-    if (scaleSuffix === 'K') parsed *= 1e3;
-    else if (scaleSuffix === 'M') parsed *= 1e6;
-    else if (scaleSuffix === 'B') parsed *= 1e9;
-    else if (scaleSuffix === 'T') parsed *= 1e12;
+    const hasScaleSuffix = Boolean(wordScale || letterScale);
+    if (wordScale && Number.isFinite(parsed)) {
+      parsed *= WORD_SCALE_MULTIPLIERS[wordScale];
+    } else if (letterScale === 'K' && Number.isFinite(parsed)) {
+      parsed *= 1e3;
+    } else if (letterScale === 'M' && Number.isFinite(parsed)) {
+      parsed *= 1e6;
+    } else if (letterScale === 'B' && Number.isFinite(parsed)) {
+      parsed *= 1e9;
+    } else if (letterScale === 'T' && Number.isFinite(parsed)) {
+      parsed *= 1e12;
+    }
 
     let tokenUnit = 'plain';
-    if (prefix.includes('$') || usdSuffix) tokenUnit = 'usd';
+    if (prefix.includes('$') || /USD/i.test(prefix) || usdSuffix) tokenUnit = 'usd';
     else if (pctSuffix) tokenUnit = 'pct';
     else if (bpsSuffix) tokenUnit = 'bps';
     else if (ratioSuffix) tokenUnit = 'ratio';
     else if (hourSuffix) tokenUnit = 'hours';
     else if (scoreSuffix) tokenUnit = 'score';
 
-    // Ignore harmless bare unitless 0 or 1 unless explicitly cited with [metric_key] or decimal
+    if (!Number.isFinite(parsed)) {
+      claims.push({
+        raw,
+        parsed: null,
+        unit: tokenUnit,
+        citedKey,
+        grounded: false,
+        matchedMetric: null,
+        expectedValue: null,
+        expectedFormatted: null,
+        reason: `Non-finite or overflowing numeric claim "${raw}"`,
+      });
+      continue;
+    }
+
+    // Ignore harmless bare unitless 0 or 1 unless explicitly cited with [metric_key], decimal, or scientific
     const isDecimal = fracPart !== undefined;
+    const isScientific = expPart !== undefined;
     if (
       tokenUnit === 'plain' &&
       !hasScaleSuffix &&
       !isDecimal &&
+      !isScientific &&
       !citedKey &&
       Math.abs(parsed) < 2
     ) {
@@ -241,18 +286,30 @@ export function verifyMemoGrounding(memoText, receipt) {
     let expectedFormatted = null;
     let reason = 'No matching value in cryptographic provenance receipt';
 
-    if (citedKey && provenance[citedKey]) {
-      const target = provenance[citedKey];
-      expectedValue = target.value;
-      expectedFormatted = target.formatted;
-      if (valuesMatch(parsed, target, { hasScaleSuffix })) {
-        grounded = true;
-        matchedMetric = citedKey;
-        reason = `Matched cited metric [${citedKey}]`;
-      } else {
+    if (citedKey) {
+      const target = Object.prototype.hasOwnProperty.call(provenance, citedKey)
+        ? provenance[citedKey]
+        : null;
+      if (!target) {
         grounded = false;
-        matchedMetric = citedKey;
-        reason = `Value ${raw} contradicts cited [${citedKey}] (expected ${target.formatted})`;
+        matchedMetric = null;
+        reason = `Unknown cited metric [${citedKey}]`;
+      } else {
+        expectedValue = target.value;
+        expectedFormatted = target.formatted;
+        if (!unitCompatible(tokenUnit, target.unit)) {
+          grounded = false;
+          matchedMetric = citedKey;
+          reason = `Unit mismatch for cited [${citedKey}]: claim "${raw}" has unit "${tokenUnit}" but metric expects "${target.unit}" (${target.formatted})`;
+        } else if (valuesMatch(parsed, target, { hasScaleSuffix })) {
+          grounded = true;
+          matchedMetric = citedKey;
+          reason = `Matched cited metric [${citedKey}]`;
+        } else {
+          grounded = false;
+          matchedMetric = citedKey;
+          reason = `Value ${raw} contradicts cited [${citedKey}] (expected ${target.formatted})`;
+        }
       }
     } else {
       // Search compatible provenance entries first, then all entries if unitless

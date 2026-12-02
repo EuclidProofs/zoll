@@ -173,7 +173,7 @@ npm start
 # 2. Or start the MCP Server over stdio directly
 npm run mcp
 
-# 3. Run the 16-test verification & secret-hygiene suite
+# 3. Run the 23-test security, verification & secret-hygiene suite
 npm test
 ```
 
@@ -192,9 +192,10 @@ npm test
 ## Security & Non-Custodial Architecture
 
 - **Non-custodial by design:** Zoll computes guarded Jupiter quotes and compiles verifiable `Ed25519SigVerify` instruction envelopes—your agent's own wallet/multisig retains full custody of signing keys.
-- **Hard `BudgetGuard` circuit breaker:** Enforces per-audit (`$0.025`) and per-session (`$0.50`) USDC spending caps *before* signing any x402 payment, returning HTTP `402 BUDGET_EXCEEDED` on breach.
-- **Strict secret redaction:** `.env` and `data/` (local ledger & Ed25519 key) are gitignored; Helius RPC URLs are always redacted to `?api-key=<redacted>` across wire logs, provenance records, and error messages.
-- **Verified CI:** `tests/test_guard.mjs` runs **16 automated tests** covering x402 v2 header decoding, `BudgetGuard`, 10-check scoring, Hallucination Polygraph mutation catching, Jupiter Guard, Helius SPL/Token-2022 + Ghost Liquidity + Alpenglow Votor parsing, Round-Trip Honeypot detection, Ed25519 tamper detection, Solana `Ed25519SigVerify` precompile verification, MCP stdio + HTTP `/mcp` + `/llms.txt`, and a repo-wide secret & local-path leak scan.
+- **Hard `BudgetGuard` circuit breaker:** Enforces isolated per-audit (`$0.025`) and per-session (`$0.50`) USDC spending caps *before* signing any x402 payment (with single-refund protection against non-2xx double-refunds), returning HTTP `402 BUDGET_EXCEEDED` on breach.
+- **Pinned Ed25519 & fail-closed slot TTL:** Receipt verification pins Zoll's trusted Ed25519 SPKI key with `crypto.timingSafeEqual`, authenticates `finalizedSlot`, `validUntilSlot`, `finalizedBlockhash`, and `reasonsDigest` inside the signed canonical payload, fails closed on missing/stale slots, and refuses swap envelopes on expired passports.
+- **Strict secret redaction & localhost CORS:** `.env` and `data/` (local ledger & Ed25519 key) are gitignored; Helius RPC URLs are always redacted to `?api-key=<redacted>` across wire logs, provenance records, and error messages; HTTP CORS is restricted to exact `localhost` / `127.0.0.1` origins and the spend ledger rejects duplicate `auditId` overwrites (`409 AUDIT_ID_CONFLICT`).
+- **Verified CI:** `tests/test_guard.mjs` runs **23 automated tests** covering x402 v2 header decoding, `BudgetGuard` concurrency & single-refund invariants, 10-check scoring, adversarial Hallucination Polygraph evasion resistance, Jupiter Guard, Helius SPL/Token-2022 + Ghost Liquidity + Alpenglow Votor parsing, Round-Trip Honeypot detection, Ed25519 pubkey pinning & slot-TTL tamper detection, Solana `Ed25519SigVerify` precompile verification, MCP stdio + HTTP `/mcp` + `/llms.txt`, and a repo-wide secret & local-path leak scan.
 
 ---
 

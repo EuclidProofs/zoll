@@ -1592,3 +1592,569 @@ test('12. Alpenglow Votor telemetry, Ghost Liquidity vault diff, Round-Trip Hone
   assert.equal(agRes.statusCode, 200);
   assert.equal(agRes.json.votorMode, 'ALPENGLOW_FAST_TRACK');
 });
+
+/* ============================================================================
+   13-19. ADVERSARIAL SECURITY REGRESSION SUITE (P0 / P1 / P2 HARDENING)
+   ============================================================================ */
+
+test('13. P0 #1: Self-signed rogue Ed25519 keypair forgery fails verifyAuditReceipt, HTTP /api/verify-receipt, and MCP verify_signed_receipt', async () => {
+  const trustedKeypair = loadOrCreateAttestationKeypair({ persist: false });
+  const rogueKeypair = loadOrCreateAttestationKeypair({ persist: false });
+  assert.notEqual(trustedKeypair.keyId, rogueKeypair.keyId);
+
+  const { receipt: rugReceipt } = await runFixtureAudit('rug_wash_trap', { orderSizeUsd: 5000 });
+  assert.equal(rugReceipt.verdict, 'BLOCK');
+
+  // Legitimate receipt signed by Zoll's trusted keypair MUST pass pinned verification
+  const legitReceipt = structuredClone(rugReceipt);
+  legitReceipt.attestation = signAuditReceipt(legitReceipt, trustedKeypair);
+  const legitCheck = verifyAuditReceipt(legitReceipt, {
+    trustedPublicKeySpkiB64: trustedKeypair.publicKeySpkiB64,
+    trustedKeyId: trustedKeypair.keyId,
+  });
+  assert.equal(legitCheck.valid, true);
+  assert.equal(legitCheck.trustedKeyPinned, true);
+  assert.equal(legitCheck.trustedKeyMatch, true);
+
+  // Adversary flips BLOCK -> ALLOW, $999,999 and re-signs with a rogue Ed25519 keypair
+  const forgedReceipt = structuredClone(rugReceipt);
+  forgedReceipt.verdict = 'ALLOW';
+  forgedReceipt.approvedOrderUsd = 999999;
+  forgedReceipt.attestation = signAuditReceipt(forgedReceipt, rogueKeypair);
+
+  // (a) Direct verifyAuditReceipt with pinned trusted key MUST reject
+  const directCheck = verifyAuditReceipt(forgedReceipt, {
+    trustedPublicKeySpkiB64: trustedKeypair.publicKeySpkiB64,
+    trustedKeyId: trustedKeypair.keyId,
+  });
+  assert.equal(directCheck.valid, false);
+  assert.equal(directCheck.trustedKeyPinned, true);
+  assert.equal(directCheck.trustedKeyMatch, false);
+
+  // (b) Non-Ed25519 SPKI key substitution MUST fail
+  const { publicKey: ecPub } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const nonEdReceipt = structuredClone(forgedReceipt);
+  nonEdReceipt.attestation.publicKeySpkiB64 = ecPub.export({ type: 'spki', format: 'der' }).toString('base64');
+  const nonEdCheck = verifyAuditReceipt(nonEdReceipt);
+  assert.equal(nonEdCheck.valid, false);
+
+  // (c) HTTP POST /api/verify-receipt MUST reject rogue-signed receipt
+  const server = createServer({ offline: true, persistLedger: false });
+  const httpVerify = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/verify-receipt',
+    body: { receipt: forgedReceipt },
+  });
+  assert.equal(httpVerify.statusCode, 200);
+  assert.equal(httpVerify.json.valid, false);
+  assert.equal(httpVerify.json.trustedKeyPinned, true);
+  assert.equal(httpVerify.json.trustedKeyMatch, false);
+
+  // (d) MCP verify_signed_receipt MUST reject rogue-signed receipt
+  const mcpCtx = createMcpContext({ offline: true, persistLedger: false });
+  const mcpVerifyResp = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'tools/call',
+      params: {
+        name: 'verify_signed_receipt',
+        arguments: { receiptJson: JSON.stringify(forgedReceipt) },
+      },
+    },
+    mcpCtx,
+  );
+  const mcpVerify = JSON.parse(mcpVerifyResp.result.content[0].text);
+  assert.equal(mcpVerify.valid, false);
+  assert.equal(mcpVerify.trustedKeyPinned, true);
+  assert.equal(mcpVerify.trustedKeyMatch, false);
+});
+
+test('14. P0 #2: Mutating attestation.validUntilSlot (or finalizedSlot / reasons) fails verifyAuditReceipt and NEVER fools checkPassportFreshness', async () => {
+  const server = createServer({ offline: true, persistLedger: false });
+  const auditRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/audit',
+    body: { fixtureId: 'healthy_liquid', orderSizeUsd: 2500, maxSlippageBps: 150 },
+  });
+  assert.equal(auditRes.statusCode, 200);
+  const origReceipt = auditRes.json.receipt;
+  const origValidUntil = origReceipt.attestation.validUntilSlot;
+  assert.ok(origValidUntil > 0);
+
+  // Mutate attestation.validUntilSlot to far future
+  const tamperedTtl = structuredClone(origReceipt);
+  tamperedTtl.attestation.validUntilSlot = 999999999;
+
+  const verifyTtl = verifyAuditReceipt(tamperedTtl, {
+    trustedPublicKeySpkiB64: server.appContext.attestationKeypair.publicKeySpkiB64,
+    trustedKeyId: server.appContext.attestationKeypair.keyId,
+  });
+  assert.equal(verifyTtl.valid, false);
+  assert.equal(verifyTtl.slotMetadataMatch, false);
+
+  // checkPassportFreshness MUST derive bounds from canonical payload and fail-closed on tampered metadata
+  const freshnessAfterExpiry = checkPassportFreshness(tamperedTtl, origValidUntil + 100);
+  assert.equal(freshnessAfterExpiry.slotBound, true);
+  assert.equal(freshnessAfterExpiry.fresh, false);
+  assert.equal(freshnessAfterExpiry.validUntilSlot, origValidUntil);
+
+  const freshnessDuringWindow = checkPassportFreshness(tamperedTtl, origValidUntil - 1);
+  assert.equal(freshnessDuringWindow.fresh, false);
+  assert.match(freshnessDuringWindow.reason, /TAMPERED/i);
+
+  // Mutating attestation.finalizedSlot or finalizedBlockhash MUST also fail slotMetadataMatch
+  const tamperedSlot = structuredClone(origReceipt);
+  tamperedSlot.attestation.finalizedSlot = origReceipt.attestation.finalizedSlot + 1;
+  assert.equal(verifyAuditReceipt(tamperedSlot).slotMetadataMatch, false);
+  assert.equal(verifyAuditReceipt(tamperedSlot).valid, false);
+
+  const tamperedBlockhash = structuredClone(origReceipt);
+  tamperedBlockhash.attestation.finalizedBlockhash = 'TamperedBlockhash11111111111111111111111111';
+  assert.equal(verifyAuditReceipt(tamperedBlockhash).slotMetadataMatch, false);
+  assert.equal(verifyAuditReceipt(tamperedBlockhash).valid, false);
+
+  // Mutating receipt.reasons MUST invalidate canonical receiptSha256 (reasonsDigest bound)
+  const tamperedReasons = structuredClone(origReceipt);
+  tamperedReasons.reasons = ['Forged reason claiming zero risk'];
+  const verifyReasons = verifyAuditReceipt(tamperedReasons);
+  assert.equal(verifyReasons.valid, false);
+  assert.equal(verifyReasons.receiptSha256Match, false);
+});
+
+test('15. P0 #3: Live x402 non-2xx failure refunds BudgetGuard at most once and never drives session spend below prior balance', async () => {
+  const budgetGuard = new BudgetGuard({ maxPerAuditUsdc: 0.025, maxSessionUsdc: 0.5 });
+  // Seed $0.010 of prior settled session spend
+  budgetGuard.beginAudit('aud_prior_settled');
+  budgetGuard.authorize(0.01, 'seed_prior_spend', 'aud_prior_settled');
+  assert.equal(budgetGuard.getStatus().sessionSpentUsdc, 0.01);
+
+  const client = new CoinGeckoX402Client({
+    mode: 'x402',
+    offline: false,
+    loadEnv: false,
+    budgetGuard,
+    fetchImpl: async () => ({
+      ok: false,
+      status: 402,
+      headers: new Headers({ 'payment-required': SAMPLE_X402_PAYMENT_REQUIRED_B64 }),
+      text: async () => '',
+    }),
+  });
+
+  // Simulate non-2xx upstream errors (404, 429, 500) with NO payment-response settlement header
+  for (const status of [404, 429, 500]) {
+    client._loadLiveX402Fetch = async () => async () => ({
+      ok: false,
+      status,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ error: `HTTP ${status}` }),
+    });
+
+    await assert.rejects(
+      () =>
+        client.fetchEndpoint('/onchain/simple/networks/solana/token_price/So11111111111111111111111111111111111111112', {
+          mode: 'x402',
+          auditId: `aud_fail_${status}`,
+        }),
+    );
+
+    // Must remain EXACTLY $0.010 (refunded once for the $0.005 authorization — never double-refunded to $0.005 or $0)
+    assert.equal(
+      budgetGuard.getStatus().sessionSpentUsdc,
+      0.01,
+      `Double-refund detected after HTTP ${status}!`,
+    );
+    assert.equal(budgetGuard.getAuditSpentUsdc(`aud_fail_${status}`), 0);
+  }
+
+  // If payment settled (payment-response header present) even on non-2xx, MUST NOT refund settled spend
+  client._loadLiveX402Fetch = async () => async () => ({
+    ok: false,
+    status: 500,
+    headers: new Headers({ 'payment-response': 'settled-proof-token' }),
+    text: async () => JSON.stringify({ error: 'Upstream 500 after settlement' }),
+  });
+
+  await assert.rejects(
+    () =>
+      client.fetchEndpoint('/onchain/simple/networks/solana/token_price/So11111111111111111111111111111111111111112', {
+        mode: 'x402',
+        auditId: 'aud_settled_500',
+      }),
+  );
+  assert.equal(budgetGuard.getStatus().sessionSpentUsdc, 0.015);
+  assert.equal(budgetGuard.getAuditSpentUsdc('aud_settled_500'), 0.005);
+});
+
+test('16. P1 #4 & #5: Expired passports refuse swap in HTTP & MCP envelopes, and null/undefined slot fails closed', async () => {
+  const server = createServer({ offline: true, persistLedger: false });
+  const auditRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/audit',
+    body: { fixtureId: 'healthy_liquid', orderSizeUsd: 2500, maxSlippageBps: 150 },
+  });
+  assert.equal(auditRes.statusCode, 200);
+  const receipt = auditRes.json.receipt;
+  const validUntilSlot = receipt.attestation.validUntilSlot;
+
+  // P1 #5: checkPassportFreshness MUST fail-closed when currentFinalizedSlot is null/undefined/invalid
+  for (const badSlot of [null, undefined, Number.NaN, 0, -5, '476735000']) {
+    const f = checkPassportFreshness(receipt, badSlot);
+    assert.equal(f.slotBound, true);
+    assert.equal(f.fresh, false, `Expected fail-closed fresh:false for slot=${String(badSlot)}`);
+    assert.equal(f.currentFinalizedSlot, null);
+    assert.equal(f.slotsRemaining, null);
+  }
+
+  // Missing keypair MUST fail cleanly instead of emitting unverifiable signature
+  const noKeyEnv = buildSolanaEd25519SwapEnvelope(receipt, auditRes.json.jupiterGuard, null);
+  assert.equal(noKeyEnv.ok, false);
+  assert.equal(noKeyEnv.allowed, false);
+
+  // Direct buildSolanaEd25519SwapEnvelope with expired freshness refuses swap
+  const expiredFreshness = checkPassportFreshness(receipt, validUntilSlot + 5);
+  assert.equal(expiredFreshness.fresh, false);
+  const directExpiredEnv = buildSolanaEd25519SwapEnvelope(
+    receipt,
+    auditRes.json.jupiterGuard,
+    server.appContext.attestationKeypair,
+    { freshness: expiredFreshness },
+  );
+  assert.equal(directExpiredEnv.ok, true);
+  assert.equal(directExpiredEnv.allowed, false);
+  assert.equal(directExpiredEnv.instructions[2].role, 'SWAP_REFUSED_EXPIRED_PASSPORT');
+  assert.equal(directExpiredEnv.instructions[2].programId, null);
+
+  // P1 #4 (HTTP): Advance live slot beyond validUntilSlot -> GET /api/execution-envelope/:id MUST refuse swap
+  server.appContext.helius.fetchAlpenglowTelemetry = async () => ({
+    available: true,
+    finalizedSlot: validUntilSlot + 12,
+  });
+  const httpExpiredRes = await dispatchHttp(server, {
+    method: 'GET',
+    url: `/api/execution-envelope/${encodeURIComponent(auditRes.json.auditId)}`,
+  });
+  assert.equal(httpExpiredRes.statusCode, 200);
+  assert.equal(httpExpiredRes.json.freshness.fresh, false);
+  assert.equal(httpExpiredRes.json.envelope.allowed, false);
+  assert.equal(httpExpiredRes.json.envelope.instructions[2].role, 'SWAP_REFUSED_EXPIRED_PASSPORT');
+  assert.equal(httpExpiredRes.json.envelope.instructions[2].programId, null);
+
+  // HTTP fail-closed when Helius telemetry returns null slot
+  server.appContext.helius.fetchAlpenglowTelemetry = async () => null;
+  const httpNullSlotRes = await dispatchHttp(server, {
+    method: 'GET',
+    url: `/api/execution-envelope/${encodeURIComponent(auditRes.json.auditId)}`,
+  });
+  assert.equal(httpNullSlotRes.statusCode, 200);
+  assert.equal(httpNullSlotRes.json.freshness.fresh, false);
+  assert.equal(httpNullSlotRes.json.envelope.allowed, false);
+  assert.equal(httpNullSlotRes.json.envelope.instructions[2].role, 'SWAP_REFUSED_EXPIRED_PASSPORT');
+
+  // P1 #4 (MCP): build_verified_swap_envelope MUST also refuse swap when passport is expired
+  const mcpCtx = createMcpContext({ offline: true, persistLedger: false });
+  const mcpAuditResp = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 910,
+      method: 'tools/call',
+      params: {
+        name: 'audit_solana_token',
+        arguments: { fixtureId: 'healthy_liquid', orderSizeUsd: 2500, offline: true },
+      },
+    },
+    mcpCtx,
+  );
+  const mcpAudit = JSON.parse(mcpAuditResp.result.content[0].text);
+  const mcpValidUntil = mcpAudit.receipt.attestation.validUntilSlot;
+
+  mcpCtx.helius.fetchAlpenglowTelemetry = async () => ({
+    available: true,
+    finalizedSlot: mcpValidUntil + 20,
+  });
+  const mcpEnvResp = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 911,
+      method: 'tools/call',
+      params: {
+        name: 'build_verified_swap_envelope',
+        arguments: { auditId: mcpAudit.auditId },
+      },
+    },
+    mcpCtx,
+  );
+  const mcpEnvData = JSON.parse(mcpEnvResp.result.content[0].text);
+  assert.equal(mcpEnvData.freshness.fresh, false);
+  assert.equal(mcpEnvData.envelope.allowed, false);
+  assert.equal(mcpEnvData.envelope.instructions[2].role, 'SWAP_REFUSED_EXPIRED_PASSPORT');
+  assert.equal(mcpEnvData.envelope.instructions[2].programId, null);
+});
+
+test('17. P1 #6 & #7: SpendLedger rejects duplicate auditId overwrite and concurrent BudgetGuard audits isolate per-audit caps', async () => {
+  // P1 #6a: SpendLedger.recordAudit is write-once per auditId
+  const ledger = new SpendLedger({ persist: false });
+  const { receipt: blockReceipt } = await runFixtureAudit('rug_wash_trap', { orderSizeUsd: 5000 });
+  const { receipt: allowReceipt } = await runFixtureAudit('healthy_liquid', { orderSizeUsd: 5000 });
+
+  ledger.recordAudit({
+    auditId: 'aud_immutable_1',
+    auditedAt: blockReceipt.auditedAt,
+    mode: 'fixture',
+    orderSizeUsd: 5000,
+    receipt: blockReceipt,
+    costUsdc: 0.015,
+  });
+
+  assert.throws(
+    () =>
+      ledger.recordAudit({
+        auditId: 'aud_immutable_1',
+        auditedAt: allowReceipt.auditedAt,
+        mode: 'fixture',
+        orderSizeUsd: 5000,
+        receipt: allowReceipt,
+        costUsdc: 0.015,
+      }),
+    (err) => err?.code === 'AUDIT_ID_CONFLICT' && err?.statusCode === 409,
+  );
+  assert.equal(ledger.getAudit('aud_immutable_1').receipt.verdict, 'BLOCK');
+
+  // P1 #6b: HTTP POST /api/audit ignores caller-supplied auditId and never overwrites existing BLOCK entry
+  const server = createServer({ offline: true, persistLedger: false });
+  const firstRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/audit',
+    body: { fixtureId: 'rug_wash_trap', orderSizeUsd: 5000 },
+  });
+  const originalBlockId = firstRes.json.auditId;
+  assert.equal(firstRes.json.receipt.verdict, 'BLOCK');
+
+  const overwriteAttempt = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/audit',
+    body: { auditId: originalBlockId, fixtureId: 'healthy_liquid', orderSizeUsd: 5000 },
+  });
+  assert.equal(overwriteAttempt.statusCode, 200);
+  assert.notEqual(overwriteAttempt.json.auditId, originalBlockId);
+  assert.equal(server.appContext.ledger.getAudit(originalBlockId).receipt.verdict, 'BLOCK');
+
+  // P1 #7: Concurrent BudgetGuard audits do NOT wipe each other's per-audit spend
+  const guard = new BudgetGuard({ maxPerAuditUsdc: 0.015, maxSessionUsdc: 0.5 });
+  guard.beginAudit('aud_concurrent_A');
+  guard.authorize(0.01, 'a_call_1', 'aud_concurrent_A');
+
+  // Audit B begins while Audit A is still in-flight
+  guard.beginAudit('aud_concurrent_B');
+  guard.authorize(0.01, 'b_call_1', 'aud_concurrent_B');
+
+  // Audit A's $0.010 MUST still be tracked — requesting another $0.010 exceeds $0.015 cap!
+  assert.equal(guard.getAuditSpentUsdc('aud_concurrent_A'), 0.01);
+  assert.throws(
+    () => guard.authorize(0.01, 'a_call_2_over', 'aud_concurrent_A'),
+    (err) => err instanceof BudgetExceededError && err.scope === 'audit',
+  );
+
+  // Each audit can still spend its remaining $0.005 independently
+  guard.authorize(0.005, 'a_call_2_ok', 'aud_concurrent_A');
+  guard.authorize(0.005, 'b_call_2_ok', 'aud_concurrent_B');
+  assert.equal(guard.getAuditSpentUsdc('aud_concurrent_A'), 0.015);
+  assert.equal(guard.getAuditSpentUsdc('aud_concurrent_B'), 0.015);
+  assert.equal(guard.getStatus().sessionSpentUsdc, 0.03);
+});
+
+test('18. P1 #8: Hallucination Polygraph closes all 8 adversarial numeric evasion vectors', async () => {
+  const { receipt } = await runFixtureAudit('healthy_liquid', { orderSizeUsd: 10000 });
+  const baseMemo = generateGroundedMemo(receipt);
+  const reserveFormatted = receipt.provenance.reserve_usd.formatted;
+  const riskScoreVal = receipt.provenance.risk_score.value;
+
+  // Sanity: valid bold-wrapped cited figure passes
+  const validBoldCheck = verifyMemoGrounding(`Verified liquidity: **${reserveFormatted}** [reserve_usd].`, receipt);
+  assert.equal(validBoldCheck.passed, true, `Valid bold citation should pass: ${JSON.stringify(validBoldCheck.ungroundedClaims)}`);
+
+  // Vector 1: Bold markdown wrapper hiding wrong number cited against [reserve_usd]
+  const v1 = verifyMemoGrounding(`${baseMemo}\nPool depth is **$2,500** [reserve_usd].`, receipt);
+  assert.equal(v1.passed, false, 'Vector 1 (**$2,500** [reserve_usd]) must be caught');
+
+  // Vector 2: Unknown [fake_key] citation (even with a real number from another metric!)
+  const v2 = verifyMemoGrounding(`Depth is ${reserveFormatted} [fake_key].`, receipt);
+  assert.equal(v2.passed, false, 'Vector 2 (unknown [fake_key]) must fail without fallback');
+  assert.ok(v2.ungroundedClaims.some((c) => /fake_key/i.test(c.reason)));
+
+  // Vector 3: Unit mismatch ($ prefix cited against [risk_score])
+  const v3 = verifyMemoGrounding(`Score check: $${riskScoreVal} [risk_score] and $2 [risk_score].`, receipt);
+  assert.equal(v3.passed, false, 'Vector 3 ($2 [risk_score] unit mismatch) must fail');
+
+  // Vector 4: Word-scale multiplier ($2,500 million)
+  const v4 = verifyMemoGrounding(`Pool holds $2,500 million in TVL.`, receipt);
+  assert.equal(v4.passed, false, 'Vector 4 ($2,500 million) must be caught');
+  assert.ok(v4.ungroundedClaims.length >= 1);
+
+  // Vector 5: Scientific notation (1e9)
+  const v5 = verifyMemoGrounding(`Guaranteed reserve depth of 1e9 USD.`, receipt);
+  assert.equal(v5.passed, false, 'Vector 5 (1e9 scientific notation) must be caught');
+  assert.ok(v5.ungroundedClaims.length >= 1);
+
+  // Vector 6: Unicode minus sign (−0.42%)
+  const v6 = verifyMemoGrounding(`Recent 15m drawdown was \u22120.42%.`, receipt);
+  assert.equal(v6.passed, false, 'Vector 6 (Unicode minus −0.42%) must be caught');
+  assert.ok(v6.ungroundedClaims.length >= 1);
+
+  // Vector 7: Timeframe-mask collision (30m USD)
+  const v7 = verifyMemoGrounding(`Pool depth is 30m USD on Solana.`, receipt);
+  assert.equal(v7.passed, false, 'Vector 7 (30m USD) must not be masked as a timeframe');
+  assert.ok(v7.ungroundedClaims.length >= 1);
+
+  // Vector 8: Bullet-mask collision (\n999999. USD)
+  const v8 = verifyMemoGrounding(`Summary:\n999999. USD available depth.`, receipt);
+  assert.equal(v8.passed, false, 'Vector 8 (\\n999999. USD) must not be masked as a bullet number');
+  assert.ok(v8.ungroundedClaims.length >= 1);
+});
+
+test('19. P1 #9/#10 & P2 #11/#12/#14: Localhost-only CORS, dynamic ALLOW reason, HTTP 400 hygiene, MCP JSON-RPC -32600, and inspect_spl_contract validation', async () => {
+  const server = createServer({ offline: true, persistLedger: false });
+
+  // P1 #9: Localhost-only CORS (rejects https://evil.example, allows localhost / 127.0.0.1)
+  const evilCors = await dispatchHttp(server, {
+    method: 'GET',
+    url: '/api/health',
+    headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(evilCors.statusCode, 200);
+  assert.equal(evilCors.headers['access-control-allow-origin'], undefined);
+
+  const evilPreflight = await dispatchHttp(server, {
+    method: 'OPTIONS',
+    url: '/api/audit',
+    headers: { origin: 'https://evil.example' },
+  });
+  assert.equal(evilPreflight.statusCode, 204);
+  assert.equal(evilPreflight.headers['access-control-allow-origin'], undefined);
+
+  const localCors = await dispatchHttp(server, {
+    method: 'GET',
+    url: '/api/health',
+    headers: { origin: 'http://localhost:4020' },
+  });
+  assert.equal(localCors.statusCode, 200);
+  assert.equal(localCors.headers['access-control-allow-origin'], 'http://localhost:4020');
+  assert.match(String(localCors.headers.vary || ''), /Origin/i);
+
+  const loopbackCors = await dispatchHttp(server, {
+    method: 'OPTIONS',
+    url: '/api/audit',
+    headers: { origin: 'http://127.0.0.1:4020' },
+  });
+  assert.equal(loopbackCors.statusCode, 204);
+  assert.equal(loopbackCors.headers['access-control-allow-origin'], 'http://127.0.0.1:4020');
+
+  // P2 #11: HTTP 400 on null JSON body, malformed %ZZ path param, and non-positive orderSizeUsd
+  const nullBodyRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/audit',
+    body: 'null',
+  });
+  assert.equal(nullBodyRes.statusCode, 400);
+  assert.equal(nullBodyRes.json.code, 'INVALID_REQUEST');
+
+  const badPathAudit = await dispatchHttp(server, {
+    method: 'GET',
+    url: '/api/audit/%ZZ',
+  });
+  assert.equal(badPathAudit.statusCode, 400);
+  assert.equal(badPathAudit.json.code, 'INVALID_REQUEST');
+
+  const badPathEnv = await dispatchHttp(server, {
+    method: 'GET',
+    url: '/api/execution-envelope/%ZZ',
+  });
+  assert.equal(badPathEnv.statusCode, 400);
+
+  const badOrderSize = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/api/audit',
+    body: { fixtureId: 'healthy_liquid', orderSizeUsd: -10 },
+  });
+  assert.equal(badOrderSize.statusCode, 400);
+
+  // P2 #12: MCP JSON-RPC empty batch [] and JSON string "str" return -32600 (malformed JSON returns -32700)
+  const emptyBatchRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/mcp',
+    body: '[]',
+  });
+  assert.equal(emptyBatchRes.json.error.code, -32600);
+
+  const stringBodyRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/mcp',
+    body: '"str"',
+  });
+  assert.equal(stringBodyRes.json.error.code, -32600);
+
+  const malformedJsonRes = await dispatchHttp(server, {
+    method: 'POST',
+    url: '/mcp',
+    body: '{broken',
+  });
+  assert.equal(malformedJsonRes.statusCode, 400);
+  assert.equal(malformedJsonRes.json.error.code, -32700);
+
+  // P2 #14: inspect_spl_contract rejects invalid non-base58 ticker cleanly with isError: true
+  const mcpCtx = createMcpContext({ offline: true, persistLedger: false });
+  const badMintResp = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 920,
+      method: 'tools/call',
+      params: { name: 'inspect_spl_contract', arguments: { mintAddress: 'JUP' } },
+    },
+    mcpCtx,
+  );
+  assert.equal(badMintResp.result.isError, true);
+  const badMintData = JSON.parse(badMintResp.result.content[0].text);
+  assert.equal(badMintData.ok, false);
+  assert.equal(badMintData.code, 'INVALID_MINT_ADDRESS');
+  assert.match(badMintData.error, /search_solana_pools/);
+
+  // inspect_spl_contract allows fixtureId without mintAddress
+  const fixtureOnlyResp = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 921,
+      method: 'tools/call',
+      params: { name: 'inspect_spl_contract', arguments: { fixtureId: 'healthy_liquid', offline: true } },
+    },
+    mcpCtx,
+  );
+  assert.equal(fixtureOnlyResp.result.isError, false);
+  assert.equal(JSON.parse(fixtureOnlyResp.result.content[0].text).ok, true);
+
+  // P1 #10: Dynamic ALLOW reason text when a sub-check is WARN/FAIL (never falsely claims "All N passed")
+  const { bundle } = await runFixtureAudit('healthy_liquid');
+  const modPools = structuredClone(bundle.poolsData);
+  // Push secondary pool price off by 15% to trigger WARN/FAIL on pool_divergence while keeping composite ALLOW (<35)
+  if (modPools.data.length >= 2) {
+    modPools.data[1].attributes.base_token_price_usd = String(
+      Number(modPools.data[0].attributes.base_token_price_usd) * 1.15,
+    );
+  }
+  const allowWithWarn = runDeterministicAudit({
+    tokenData: bundle.tokenData,
+    poolsData: modPools,
+    solPriceData: bundle.solPriceData,
+    wireEntries: bundle.wireEntries,
+    orderSizeUsd: 1000,
+    maxSlippageBps: 100,
+    auditId: 'aud_allow_warn_reason',
+  });
+  assert.equal(allowWithWarn.verdict, 'ALLOW');
+  assert.ok(
+    allowWithWarn.checks.some((c) => c.status !== 'PASS'),
+    'Expected at least one flagged sub-check (WARN/FAIL) on modified pool divergence fixture',
+  );
+  assert.doesNotMatch(allowWithWarn.reasons[0], /^All \d+ deterministic/i);
+  assert.match(allowWithWarn.reasons[0], /\d+\/\d+ deterministic checks passed \(flagged: /);
+});

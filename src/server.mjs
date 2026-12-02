@@ -47,6 +47,20 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const DEFAULT_PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
 const MAX_BODY_BYTES = 1024 * 1024; // 1 MiB
+const MAX_MCP_BATCH_SIZE = 20;
+const LOCALHOST_ORIGIN_RE = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i;
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function safeDecodePathParam(raw) {
+  try {
+    return { ok: true, value: decodeURIComponent(raw).trim() };
+  } catch {
+    return { ok: false, value: '' };
+  }
+}
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -121,11 +135,14 @@ export function estimatePoolPreviewRisk(pool) {
 /**
  * Normalize a CoinGecko/GeckoTerminal JSON:API pools response into an array
  * of UI-ready pool summary cards with pre-audit risk hints.
+ * When `query` is provided, boosts exact case-insensitive base symbol / mint
+ * matches ahead of substring matches (e.g. `JUP` ahead of `JupUSD`).
  *
  * @param {any} payload
  * @param {number} [limit=20]
+ * @param {string} [query='']
  */
-export function normalizePoolsResponse(payload, limit = 20) {
+export function normalizePoolsResponse(payload, limit = 20, query = '') {
   const includedTokens = new Map();
   const included = Array.isArray(payload?.included) ? payload.included : [];
   for (const item of included) {
@@ -136,14 +153,37 @@ export function normalizePoolsResponse(payload, limit = 20) {
 
   const rawPools = Array.isArray(payload?.data) ? payload.data : [];
   const cap = Math.max(1, Math.min(50, Math.floor(safeNum(limit, 20))));
-  return rawPools.slice(0, cap).map((poolItem) => {
+  const normalized = rawPools.map((poolItem, idx) => {
     const summary = normalizePoolSummary(poolItem, includedTokens);
     const preview = estimatePoolPreviewRisk(summary);
     return {
-      ...summary,
-      ...preview,
+      pool: {
+        ...summary,
+        ...preview,
+      },
+      idx,
     };
   });
+
+  const qNorm = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  if (qNorm) {
+    const rankOf = (pool) => {
+      const sym = String(pool.symbol || '').trim().toLowerCase();
+      const mint = String(pool.mintAddress || '').trim().toLowerCase();
+      const nameBase = String(pool.name || '').split('/')[0].trim().toLowerCase();
+      if (sym === qNorm || nameBase === qNorm || (mint && mint === qNorm)) return 0;
+      if (sym.startsWith(qNorm) || nameBase.startsWith(qNorm)) return 1;
+      return 2;
+    };
+    normalized.sort((a, b) => {
+      const ra = rankOf(a.pool);
+      const rb = rankOf(b.pool);
+      if (ra !== rb) return ra - rb;
+      return a.idx - b.idx;
+    });
+  }
+
+  return normalized.slice(0, cap).map((entry) => entry.pool);
 }
 
 /**
@@ -242,6 +282,9 @@ export function buildAgentBrief(audit) {
     ed25519Sealed: Boolean(att?.signatureB64),
     ed25519KeyId: att?.keyId ?? null,
     receiptSha256: att?.receiptSha256 ?? null,
+    finalizedSlot: att?.finalizedSlot ?? receipt.alpenglowTelemetry?.finalizedSlot ?? null,
+    validUntilSlot: att?.validUntilSlot ?? null,
+    ttlSlots: att?.ttlSlots ?? null,
     groundingPassed: Boolean(grounding.passed),
     groundingScorePct: grounding.scorePct ?? 100,
     groundingRule:
@@ -291,7 +334,7 @@ export function buildAgentBrief(audit) {
 /**
  * Execute the full 5-stage x402 Alpha Guard pipeline:
  * 1. CoinGeckoX402Client.fetchAuditBundle (3-4 calls + live 402 capture + SHA-256)
- * 2. runDeterministicAudit (6 checks + slippage curve + provenance map)
+ * 2. runDeterministicAudit (10 checks + slippage curve + provenance map)
  * 3. generateGroundedMemo (inline [metric_key] citations)
  * 4. verifyMemoGrounding (deterministic numeric grounding gate)
  * 5. evaluateJupiterGuard (hard BLOCK veto / CAP_SIZE trim / ALLOW + Blink preview)
@@ -301,6 +344,13 @@ export function buildAgentBrief(audit) {
  * @param {ReturnType<typeof createAppContext>} ctx
  */
 export async function runFullAudit(params = {}, ctx) {
+  if (!isPlainObject(params)) {
+    const err = new Error('Audit parameters must be a JSON object');
+    err.statusCode = 400;
+    err.code = 'INVALID_REQUEST';
+    throw err;
+  }
+
   const { client, ledger } = ctx;
 
   const mintOrQuery =
@@ -321,8 +371,19 @@ export async function runFullAudit(params = {}, ctx) {
     throw err;
   }
 
+  let rawOrderUsd = 2500;
+  if (params.orderSizeUsd !== undefined && params.orderSizeUsd !== null && params.orderSizeUsd !== '') {
+    const parsedOrder = Number(params.orderSizeUsd);
+    if (!Number.isFinite(parsedOrder) || parsedOrder <= 0) {
+      const err = new Error('orderSizeUsd must be a positive finite number');
+      err.statusCode = 400;
+      err.code = 'INVALID_REQUEST';
+      throw err;
+    }
+    rawOrderUsd = parsedOrder;
+  }
   const orderSizeUsd = roundTo(
-    Math.max(1, Math.min(10_000_000, safeNum(params.orderSizeUsd, 2500))),
+    Math.max(10, Math.min(10_000_000, rawOrderUsd)),
     2,
   );
   const maxSlippageBps = Math.max(
@@ -340,13 +401,13 @@ export async function runFullAudit(params = {}, ctx) {
       client.config.offline,
   );
 
+  // Never trust caller-supplied auditId or enforceBudget: false on public audits.
   const bundle = await client.fetchAuditBundle({
     mintOrQuery,
     fixtureId,
     mode: requestedMode,
     offline,
-    auditId: params.auditId,
-    enforceBudget: params.enforceBudget,
+    enforceBudget: params.enforceBudget === true,
   });
 
   const resolvedMint =
@@ -434,8 +495,13 @@ export async function runFullAudit(params = {}, ctx) {
     jupiterGuard.liveSlippageCurve = jupiterSlippageCurve;
   }
 
+  const initialFreshness = receipt.attestation
+    ? checkPassportFreshness(receipt, receipt.alpenglowTelemetry?.finalizedSlot ?? null)
+    : null;
   const executionEnvelope = receipt.attestation
-    ? buildSolanaEd25519SwapEnvelope(receipt, jupiterGuard, ctx.attestationKeypair)
+    ? buildSolanaEd25519SwapEnvelope(receipt, jupiterGuard, ctx.attestationKeypair, {
+        freshness: initialFreshness,
+      })
     : null;
 
   const auditBase = {
@@ -573,7 +639,7 @@ export async function fetchSearchPools(params = {}, ctx) {
     });
   }
 
-  const pools = normalizePoolsResponse(result.data, limit);
+  const pools = normalizePoolsResponse(result.data, limit, q);
   return {
     ok: true,
     query: q,
@@ -587,15 +653,19 @@ export async function fetchSearchPools(params = {}, ctx) {
   };
 }
 
-function setCorsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function setCorsHeaders(req, res) {
+  const origin = req?.headers?.origin;
+  if (typeof origin === 'string' && LOCALHOST_ORIGIN_RE.test(origin.trim())) {
+    res.setHeader('Access-Control-Allow-Origin', origin.trim());
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept');
   res.setHeader('X-Content-Type-Options', 'nosniff');
 }
 
-function sendJson(res, statusCode, payload) {
-  setCorsHeaders(res);
+function sendJson(req, res, statusCode, payload) {
+  setCorsHeaders(req, res);
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -609,21 +679,30 @@ function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let totalBytes = 0;
+    let tooLarge = false;
+    let settled = false;
 
     req.on('data', (chunk) => {
+      if (tooLarge) return;
       totalBytes += chunk.length;
       if (totalBytes > MAX_BODY_BYTES) {
-        const err = new Error('Request payload exceeds 1 MiB limit');
-        err.statusCode = 413;
-        err.code = 'PAYLOAD_TOO_LARGE';
-        reject(err);
-        req.destroy();
+        tooLarge = true;
+        chunks.length = 0;
         return;
       }
       chunks.push(chunk);
     });
 
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      if (tooLarge) {
+        const err = new Error('Request payload exceeds 1 MiB limit');
+        err.statusCode = 413;
+        err.code = 'PAYLOAD_TOO_LARGE';
+        reject(err);
+        return;
+      }
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) {
         resolve({});
@@ -639,12 +718,16 @@ function readJsonBody(req) {
       }
     });
 
-    req.on('error', (err) => reject(err));
+    req.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
   });
 }
 
 function serveStaticFile(req, res, pathname, publicDir) {
-  setCorsHeaders(res);
+  setCorsHeaders(req, res);
   if (pathname === '/favicon.ico') {
     const favPath = path.join(publicDir, 'favicon.ico');
     if (!fs.existsSync(favPath)) {
@@ -658,7 +741,7 @@ function serveStaticFile(req, res, pathname, publicDir) {
   try {
     relPath = decodeURIComponent(relPath);
   } catch {
-    sendJson(res, 400, { ok: false, error: 'Invalid URL encoding' });
+    sendJson(req, res, 400, { ok: false, error: 'Invalid URL encoding' });
     return;
   }
 
@@ -667,12 +750,12 @@ function serveStaticFile(req, res, pathname, publicDir) {
 
   // Strict directory containment check
   if (fullPath !== publicDir && !fullPath.startsWith(publicDir + path.sep)) {
-    sendJson(res, 403, { ok: false, error: 'Forbidden path' });
+    sendJson(req, res, 403, { ok: false, error: 'Forbidden path' });
     return;
   }
 
   if (!fs.existsSync(fullPath) || !fs.statSync(fullPath).isFile()) {
-    sendJson(res, 404, { ok: false, error: 'Not found' });
+    sendJson(req, res, 404, { ok: false, error: 'Not found' });
     return;
   }
 
@@ -759,7 +842,7 @@ function buildLlmsTxt(origin, status, heliusStatus, keyId) {
   return [
     '# Zoll — Solana Pre-Trade Customs & Cryptographic x402 Clearing House',
     '',
-    '> Dual-source CoinGecko x402 + Helius Solana Mainnet RPC pre-trade customs engine with deterministic 8-check scoring, Ed25519-signed Clearing Certificates, Hallucination Polygraph grounding gate, and Jupiter execution guard.',
+    '> Dual-source CoinGecko x402 + Helius Solana Mainnet RPC pre-trade customs engine with deterministic 10-check scoring, Ed25519-signed Clearing Certificates, Hallucination Polygraph grounding gate, and Jupiter execution guard.',
     '',
     '## Point Your Agent Here',
     `- MCP Streamable HTTP (JSON-RPC 2.0): POST ${origin}/mcp`,
@@ -811,8 +894,8 @@ function buildLlmsTxt(origin, status, heliusStatus, keyId) {
   ].join('\n');
 }
 
-function sendText(res, statusCode, text, contentType = 'text/plain; charset=utf-8') {
-  setCorsHeaders(res);
+function sendText(req, res, statusCode, text, contentType = 'text/plain; charset=utf-8') {
+  setCorsHeaders(req, res);
   res.writeHead(statusCode, {
     'Content-Type': contentType,
     'Content-Length': Buffer.byteLength(text),
@@ -832,14 +915,24 @@ export function createRequestHandler(ctx) {
     try {
       const method = (req.method || 'GET').toUpperCase();
       if (method === 'OPTIONS') {
-        setCorsHeaders(res);
+        setCorsHeaders(req, res);
         res.writeHead(204);
         res.end();
         return;
       }
 
-      const hostHeader = req.headers?.host || '127.0.0.1';
-      const parsedUrl = new URL(req.url || '/', `http://${hostHeader}`);
+      let parsedUrl;
+      try {
+        const hostHeader = req.headers?.host || '127.0.0.1';
+        parsedUrl = new URL(req.url || '/', `http://${hostHeader}`);
+      } catch {
+        sendJson(req, res, 400, {
+          ok: false,
+          code: 'INVALID_URL',
+          error: 'Malformed request URL or Host header',
+        });
+        return;
+      }
       const pathname = parsedUrl.pathname;
       const origin = `${parsedUrl.protocol}//${parsedUrl.host}`;
 
@@ -849,19 +942,19 @@ export function createRequestHandler(ctx) {
         const heliusStatus = ctx.helius ? ctx.helius.getStatus() : { configured: false };
         const txt = buildLlmsTxt(origin, status, heliusStatus, ctx.attestationKeypair?.keyId);
         if (method === 'HEAD') {
-          setCorsHeaders(res);
+          setCorsHeaders(req, res);
           res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Content-Length': Buffer.byteLength(txt) });
           res.end();
           return;
         }
-        sendText(res, 200, txt, 'text/plain; charset=utf-8');
+        sendText(req, res, 200, txt, 'text/plain; charset=utf-8');
         return;
       }
 
       // 0b. GET /mcp or GET /.well-known/agent.json (MCP HTTP discovery descriptor)
       if (method === 'GET' && (pathname === '/mcp' || pathname === '/.well-known/agent.json')) {
         const mcp = await loadMcpModule();
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           protocol: 'model-context-protocol',
           protocolVersion: mcp.MCP_PROTOCOL_VERSION,
@@ -895,31 +988,79 @@ export function createRequestHandler(ctx) {
 
       // 0c. POST /mcp (Live Streamable HTTP MCP JSON-RPC 2.0 endpoint!)
       if (method === 'POST' && pathname === '/mcp') {
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (err) {
+          if (err?.code === 'INVALID_JSON') {
+            sendJson(req, res, 400, {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32700, message: 'Parse error: invalid JSON' },
+            });
+            return;
+          }
+          throw err;
+        }
         const mcp = await loadMcpModule();
-        const body = await readJsonBody(req);
         if (Array.isArray(body)) {
+          if (body.length === 0) {
+            sendJson(req, res, 200, {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32600, message: 'Invalid Request: batch array must not be empty' },
+            });
+            return;
+          }
+          if (body.length > MAX_MCP_BATCH_SIZE) {
+            sendJson(req, res, 400, {
+              jsonrpc: '2.0',
+              id: null,
+              error: {
+                code: -32600,
+                message: `Invalid Request: batch length ${body.length} exceeds limit of ${MAX_MCP_BATCH_SIZE}`,
+              },
+            });
+            return;
+          }
           const results = [];
           for (const item of body) {
+            if (!isPlainObject(item)) {
+              results.push({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32600, message: 'Invalid Request: expected JSON-RPC object' },
+              });
+              continue;
+            }
             const resp = await mcp.handleMcpMessage(item, ctx);
             if (resp !== null) results.push(resp);
           }
           if (results.length === 0) {
-            setCorsHeaders(res);
+            setCorsHeaders(req, res);
             res.writeHead(202);
             res.end();
             return;
           }
-          sendJson(res, 200, results);
+          sendJson(req, res, 200, results);
+          return;
+        }
+        if (!isPlainObject(body)) {
+          sendJson(req, res, 200, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32600, message: 'Invalid Request: expected JSON-RPC object' },
+          });
           return;
         }
         const response = await mcp.handleMcpMessage(body, ctx);
         if (response === null) {
-          setCorsHeaders(res);
+          setCorsHeaders(req, res);
           res.writeHead(202);
           res.end();
           return;
         }
-        sendJson(res, 200, response);
+        sendJson(req, res, 200, response);
         return;
       }
 
@@ -927,7 +1068,7 @@ export function createRequestHandler(ctx) {
       if (method === 'GET' && pathname === '/api/health') {
         const status = ctx.client.getStatus();
         const heliusStatus = ctx.helius ? ctx.helius.getStatus() : { configured: false, offline: true };
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           service: 'zoll',
           mode: status.effectiveMode,
@@ -952,13 +1093,22 @@ export function createRequestHandler(ctx) {
         const telemetry = ctx.helius
           ? await ctx.helius.fetchAlpenglowTelemetry({ offline })
           : { available: false, reason: 'Helius client unavailable' };
-        sendJson(res, 200, { ok: true, ...telemetry });
+        sendJson(req, res, 200, { ok: true, ...telemetry });
         return;
       }
 
       // 1c. GET /api/execution-envelope/:id (Solana Ed25519SigVerify precompile + Memo + Jupiter envelope)
       if (method === 'GET' && pathname.startsWith('/api/execution-envelope/')) {
-        const id = decodeURIComponent(pathname.slice('/api/execution-envelope/'.length)).trim();
+        const decodedId = safeDecodePathParam(pathname.slice('/api/execution-envelope/'.length));
+        if (!decodedId.ok || !decodedId.value) {
+          sendJson(req, res, 400, {
+            ok: false,
+            code: 'INVALID_REQUEST',
+            error: 'Invalid URL encoding in audit ID',
+          });
+          return;
+        }
+        const id = decodedId.value;
         const stored = id === 'latest'
           ? (() => {
               const latest = ctx.ledger.getFullLedger().recentAudits?.[0];
@@ -966,17 +1116,21 @@ export function createRequestHandler(ctx) {
             })()
           : ctx.ledger.getAudit(id);
         if (!stored?.receipt) {
-          sendJson(res, 404, { ok: false, code: 'AUDIT_NOT_FOUND', error: `Audit "${id}" not found` });
+          sendJson(req, res, 404, { ok: false, code: 'AUDIT_NOT_FOUND', error: `Audit "${id}" not found` });
           return;
         }
-        const env =
-          stored.executionEnvelope ||
-          buildSolanaEd25519SwapEnvelope(stored.receipt, stored.jupiterGuard, ctx.attestationKeypair);
-        const curTelemetry = ctx.helius && !ctx.client.config.offline
-          ? await ctx.helius.fetchAlpenglowTelemetry({ offline: false }).catch(() => null)
+        const isOfflineReceipt = Boolean(ctx.client.config.offline || stored.mode === 'fixture');
+        const curTelemetry = ctx.helius
+          ? await ctx.helius.fetchAlpenglowTelemetry({ offline: isOfflineReceipt }).catch(() => null)
           : null;
         const freshness = checkPassportFreshness(stored.receipt, curTelemetry?.finalizedSlot ?? null);
-        sendJson(res, 200, { ok: true, freshness, envelope: env });
+        const env = buildSolanaEd25519SwapEnvelope(
+          stored.receipt,
+          stored.jupiterGuard,
+          ctx.attestationKeypair,
+          { freshness },
+        );
+        sendJson(req, res, 200, { ok: true, freshness, envelope: env });
         return;
       }
 
@@ -986,7 +1140,7 @@ export function createRequestHandler(ctx) {
         const limit = parsedUrl.searchParams.get('limit') || 12;
         const offline = parsedUrl.searchParams.get('offline') === 'true';
         const data = await fetchTrendingPools({ mode, limit, offline }, ctx);
-        sendJson(res, 200, data);
+        sendJson(req, res, 200, data);
         return;
       }
 
@@ -997,24 +1151,48 @@ export function createRequestHandler(ctx) {
         const limit = parsedUrl.searchParams.get('limit') || 12;
         const offline = parsedUrl.searchParams.get('offline') === 'true';
         const data = await fetchSearchPools({ q, mode, limit, offline }, ctx);
-        sendJson(res, 200, data);
+        sendJson(req, res, 200, data);
         return;
       }
 
       // 4. POST /api/audit
       if (method === 'POST' && pathname === '/api/audit') {
         const body = await readJsonBody(req);
-        const result = await runFullAudit(body, ctx);
-        sendJson(res, 200, result);
+        if (!isPlainObject(body)) {
+          sendJson(req, res, 400, {
+            ok: false,
+            code: 'INVALID_REQUEST',
+            error: 'Request body must be a JSON object',
+          });
+          return;
+        }
+        // Strip untrusted auditId and never allow enforceBudget: false to disable BudgetGuard
+        const { auditId: _ignoredAuditId, enforceBudget: rawEnforceBudget, ...safeBody } = body;
+        const result = await runFullAudit(
+          {
+            ...safeBody,
+            ...(rawEnforceBudget === true ? { enforceBudget: true } : {}),
+          },
+          ctx,
+        );
+        sendJson(req, res, 200, result);
         return;
       }
 
       // 5. POST /api/verify-memo
       if (method === 'POST' && pathname === '/api/verify-memo') {
         const body = await readJsonBody(req);
-        const memoText = body?.memoText;
+        if (!isPlainObject(body)) {
+          sendJson(req, res, 400, {
+            ok: false,
+            code: 'INVALID_REQUEST',
+            error: 'Request body must be a JSON object',
+          });
+          return;
+        }
+        const memoText = body.memoText;
         if (typeof memoText !== 'string' || !memoText.trim()) {
-          sendJson(res, 400, {
+          sendJson(req, res, 400, {
             ok: false,
             code: 'INVALID_REQUEST',
             error: 'memoText (non-empty string) is required',
@@ -1022,15 +1200,15 @@ export function createRequestHandler(ctx) {
           return;
         }
 
-        let receipt = body?.receipt || null;
-        const auditId = typeof body?.auditId === 'string' ? body.auditId.trim() : '';
+        let receipt = body.receipt || null;
+        const auditId = typeof body.auditId === 'string' ? body.auditId.trim() : '';
         if (!receipt && auditId) {
           const stored = ctx.ledger.getAudit(auditId);
           receipt = stored?.receipt || stored || null;
         }
 
         if (!receipt || typeof receipt !== 'object') {
-          sendJson(res, 404, {
+          sendJson(req, res, 404, {
             ok: false,
             code: 'RECEIPT_NOT_FOUND',
             error: auditId
@@ -1041,7 +1219,7 @@ export function createRequestHandler(ctx) {
         }
 
         const grounding = verifyMemoGrounding(memoText, receipt);
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           auditId: auditId || receipt.auditId || null,
           memoText,
@@ -1060,14 +1238,22 @@ export function createRequestHandler(ctx) {
       // 5b. POST /api/verify-receipt (Ed25519 Clearing Certificate verification)
       if (method === 'POST' && pathname === '/api/verify-receipt') {
         const body = await readJsonBody(req);
-        let receipt = body?.receipt || null;
-        const auditId = typeof body?.auditId === 'string' ? body.auditId.trim() : '';
+        if (!isPlainObject(body)) {
+          sendJson(req, res, 400, {
+            ok: false,
+            code: 'INVALID_REQUEST',
+            error: 'Request body must be a JSON object',
+          });
+          return;
+        }
+        let receipt = body.receipt || null;
+        const auditId = typeof body.auditId === 'string' ? body.auditId.trim() : '';
         if (!receipt && auditId) {
           const stored = ctx.ledger.getAudit(auditId);
           receipt = stored?.receipt || stored || null;
         }
         if (!receipt || typeof receipt !== 'object') {
-          sendJson(res, 404, {
+          sendJson(req, res, 404, {
             ok: false,
             code: 'RECEIPT_NOT_FOUND',
             error: auditId
@@ -1076,8 +1262,11 @@ export function createRequestHandler(ctx) {
           });
           return;
         }
-        const verification = verifyAuditReceipt(receipt);
-        sendJson(res, 200, {
+        const verification = verifyAuditReceipt(receipt, {
+          trustedPublicKeySpkiB64: ctx.attestationKeypair?.publicKeySpkiB64,
+          trustedKeyId: ctx.attestationKeypair?.keyId,
+        });
+        sendJson(req, res, 200, {
           ok: true,
           auditId: receipt.auditId || auditId || null,
           ...verification,
@@ -1088,7 +1277,7 @@ export function createRequestHandler(ctx) {
       // 6. GET /api/ledger
       if (method === 'GET' && pathname === '/api/ledger') {
         const full = ctx.ledger.getFullLedger();
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           ...full,
           budget: ctx.client.budgetGuard.getStatus(),
@@ -1098,7 +1287,16 @@ export function createRequestHandler(ctx) {
 
       // 7b. GET /api/agent-payload/:id (Exact MCP agent tool payload + config preview)
       if (method === 'GET' && pathname.startsWith('/api/agent-payload/')) {
-        const id = decodeURIComponent(pathname.slice('/api/agent-payload/'.length)).trim();
+        const decodedId = safeDecodePathParam(pathname.slice('/api/agent-payload/'.length));
+        if (!decodedId.ok || !decodedId.value) {
+          sendJson(req, res, 400, {
+            ok: false,
+            code: 'INVALID_REQUEST',
+            error: 'Invalid URL encoding in audit ID',
+          });
+          return;
+        }
+        const id = decodedId.value;
         const stored = id === 'latest'
           ? (() => {
               const latest = ctx.ledger.getFullLedger().recentAudits?.[0];
@@ -1106,7 +1304,7 @@ export function createRequestHandler(ctx) {
             })()
           : ctx.ledger.getAudit(id);
         if (!stored) {
-          sendJson(res, 404, {
+          sendJson(req, res, 404, {
             ok: false,
             code: 'AUDIT_NOT_FOUND',
             error: `Audit "${id}" not found`,
@@ -1117,7 +1315,7 @@ export function createRequestHandler(ctx) {
         const brief = stored.agentDirective
           ? { agentDirective: stored.agentDirective, agentSummaryMarkdown: stored.agentSummaryMarkdown }
           : buildAgentBrief(stored);
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           mcpToolCall: {
             jsonrpc: '2.0',
@@ -1173,21 +1371,22 @@ export function createRequestHandler(ctx) {
 
       // 7. GET /api/audit/:id
       if (method === 'GET' && pathname.startsWith('/api/audit/')) {
-        const id = decodeURIComponent(pathname.slice('/api/audit/'.length)).trim();
-        if (!id || id.includes('/')) {
-          sendJson(res, 400, { ok: false, code: 'INVALID_REQUEST', error: 'Invalid audit ID' });
+        const decodedId = safeDecodePathParam(pathname.slice('/api/audit/'.length));
+        if (!decodedId.ok || !decodedId.value || decodedId.value.includes('/')) {
+          sendJson(req, res, 400, { ok: false, code: 'INVALID_REQUEST', error: 'Invalid audit ID' });
           return;
         }
+        const id = decodedId.value;
         const stored = ctx.ledger.getAudit(id);
         if (!stored) {
-          sendJson(res, 404, {
+          sendJson(req, res, 404, {
             ok: false,
             code: 'AUDIT_NOT_FOUND',
             error: `Audit "${id}" not found`,
           });
           return;
         }
-        sendJson(res, 200, {
+        sendJson(req, res, 200, {
           ok: true,
           ...stored,
         });
@@ -1196,7 +1395,7 @@ export function createRequestHandler(ctx) {
 
       // Unknown /api/* route
       if (pathname.startsWith('/api/')) {
-        sendJson(res, 404, {
+        sendJson(req, res, 404, {
           ok: false,
           code: 'NOT_FOUND',
           error: `Unknown API endpoint: ${method} ${pathname}`,
@@ -1210,11 +1409,11 @@ export function createRequestHandler(ctx) {
         return;
       }
 
-      sendJson(res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: 'Method not allowed' });
+      sendJson(req, res, 405, { ok: false, code: 'METHOD_NOT_ALLOWED', error: 'Method not allowed' });
     } catch (err) {
       const { statusCode, body } = mapErrorToResponse(err);
       if (!res.headersSent) {
-        sendJson(res, statusCode, body);
+        sendJson(req, res, statusCode, body);
       }
     }
   };

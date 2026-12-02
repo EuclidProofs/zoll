@@ -250,19 +250,54 @@ export class BudgetGuard {
     const maxSession = safeNum(options.maxSessionUsdc, DEFAULT_MAX_SESSION_USDC);
     this.maxPerAuditMicro = Math.max(0, Math.round(maxAudit * MICRO_UNIT));
     this.maxSessionMicro = Math.max(0, Math.round(maxSession * MICRO_UNIT));
-    this.auditSpentMicro = 0;
+    /** @type {Map<string, number>} */
+    this.auditSpentById = new Map();
     this.sessionSpentMicro = 0;
     this.totalAuthorizations = 0;
     this.currentAuditId = null;
   }
 
-  beginAudit(auditId = null) {
-    this.auditSpentMicro = 0;
-    this.currentAuditId = auditId;
+  _resolveAuditKey(auditId) {
+    if (typeof auditId === 'string' && auditId.trim()) return auditId.trim();
+    if (typeof this.currentAuditId === 'string' && this.currentAuditId.trim()) {
+      return this.currentAuditId.trim();
+    }
+    return 'default';
   }
 
-  resetAudit() {
-    this.auditSpentMicro = 0;
+  get auditSpentMicro() {
+    const key = this._resolveAuditKey();
+    return this.auditSpentById.get(key) ?? 0;
+  }
+
+  getAuditSpentUsdc(auditId = undefined) {
+    const key = this._resolveAuditKey(auditId);
+    return roundTo((this.auditSpentById.get(key) ?? 0) / MICRO_UNIT, 6);
+  }
+
+  beginAudit(auditId = null) {
+    const hasExplicitId = typeof auditId === 'string' && auditId.trim().length > 0;
+    const key = hasExplicitId ? auditId.trim() : 'default';
+    this.currentAuditId = hasExplicitId ? key : null;
+    if (!hasExplicitId) {
+      this.auditSpentById.set('default', 0);
+    } else if (!this.auditSpentById.has(key)) {
+      this.auditSpentById.set(key, 0);
+    }
+    // Bound map memory in long-running processes
+    if (this.auditSpentById.size > 500) {
+      for (const oldKey of this.auditSpentById.keys()) {
+        if (oldKey !== key && oldKey !== 'default') {
+          this.auditSpentById.delete(oldKey);
+          if (this.auditSpentById.size <= 400) break;
+        }
+      }
+    }
+  }
+
+  resetAudit(auditId = undefined) {
+    const key = this._resolveAuditKey(auditId);
+    this.auditSpentById.set(key, 0);
   }
 
   /**
@@ -271,17 +306,20 @@ export class BudgetGuard {
    *
    * @param {number} amountUsdc
    * @param {string} [context]
+   * @param {string} [auditId]
    */
-  check(amountUsdc, context = '') {
+  check(amountUsdc, context = '', auditId = undefined) {
+    const key = this._resolveAuditKey(auditId);
+    const auditSpentMicro = this.auditSpentById.get(key) ?? 0;
     const reqMicro = Math.max(0, Math.round(safeNum(amountUsdc, 0) * MICRO_UNIT));
-    if (this.auditSpentMicro + reqMicro > this.maxPerAuditMicro) {
-      const remaining = Math.max(0, this.maxPerAuditMicro - this.auditSpentMicro) / MICRO_UNIT;
+    if (auditSpentMicro + reqMicro > this.maxPerAuditMicro) {
+      const remaining = Math.max(0, this.maxPerAuditMicro - auditSpentMicro) / MICRO_UNIT;
       throw new BudgetExceededError(
-        `Per-audit USDC budget exceeded: requested $${(reqMicro / MICRO_UNIT).toFixed(4)} with $${(this.auditSpentMicro / MICRO_UNIT).toFixed(4)} already spent (cap $${(this.maxPerAuditMicro / MICRO_UNIT).toFixed(4)})`,
+        `Per-audit USDC budget exceeded: requested $${(reqMicro / MICRO_UNIT).toFixed(4)} with $${(auditSpentMicro / MICRO_UNIT).toFixed(4)} already spent (cap $${(this.maxPerAuditMicro / MICRO_UNIT).toFixed(4)})`,
         {
           scope: 'audit',
           requestedUsdc: roundTo(reqMicro / MICRO_UNIT, 6),
-          spentUsdc: roundTo(this.auditSpentMicro / MICRO_UNIT, 6),
+          spentUsdc: roundTo(auditSpentMicro / MICRO_UNIT, 6),
           capUsdc: roundTo(this.maxPerAuditMicro / MICRO_UNIT, 6),
           remainingUsdc: roundTo(remaining, 6),
           context,
@@ -311,41 +349,56 @@ export class BudgetGuard {
    *
    * @param {number} amountUsdc
    * @param {string} [context]
+   * @param {string} [auditId]
    */
-  authorize(amountUsdc, context = '') {
-    this.check(amountUsdc, context);
+  authorize(amountUsdc, context = '', auditId = undefined) {
+    const key = this._resolveAuditKey(auditId);
+    this.check(amountUsdc, context, key);
     const reqMicro = Math.max(0, Math.round(safeNum(amountUsdc, 0) * MICRO_UNIT));
-    this.auditSpentMicro += reqMicro;
+    const prevAuditMicro = this.auditSpentById.get(key) ?? 0;
+    this.auditSpentById.set(key, prevAuditMicro + reqMicro);
     this.sessionSpentMicro += reqMicro;
     this.totalAuthorizations += 1;
-    return this.getStatus();
+    return this.getStatus(key);
   }
 
   /**
    * Alias for `authorize` for callers expecting `recordSpend`.
    */
-  recordSpend(amountUsdc, context = '') {
-    return this.authorize(amountUsdc, context);
+  recordSpend(amountUsdc, context = '', auditId = undefined) {
+    return this.authorize(amountUsdc, context, auditId);
   }
 
   /**
    * Refund a previously authorized reservation if an upstream network error occurred
    * before settlement.
    * @param {number} amountUsdc
+   * @param {string} [auditId]
    */
-  refund(amountUsdc) {
+  refund(amountUsdc, auditId = undefined) {
+    const key = this._resolveAuditKey(auditId);
     const refundMicro = Math.max(0, Math.round(safeNum(amountUsdc, 0) * MICRO_UNIT));
-    this.auditSpentMicro = Math.max(0, this.auditSpentMicro - refundMicro);
+    const prevAuditMicro = this.auditSpentById.get(key) ?? 0;
+    this.auditSpentById.set(key, Math.max(0, prevAuditMicro - refundMicro));
     this.sessionSpentMicro = Math.max(0, this.sessionSpentMicro - refundMicro);
   }
 
-  getStatus() {
+  /**
+   * Alias for `refund`.
+   */
+  refundCall(amountUsdc, auditId = undefined) {
+    return this.refund(amountUsdc, auditId);
+  }
+
+  getStatus(auditId = undefined) {
+    const key = this._resolveAuditKey(auditId);
+    const auditSpentMicro = this.auditSpentById.get(key) ?? 0;
     return {
       maxPerAuditUsdc: roundTo(this.maxPerAuditMicro / MICRO_UNIT, 6),
       maxSessionUsdc: roundTo(this.maxSessionMicro / MICRO_UNIT, 6),
-      auditSpentUsdc: roundTo(this.auditSpentMicro / MICRO_UNIT, 6),
+      auditSpentUsdc: roundTo(auditSpentMicro / MICRO_UNIT, 6),
       sessionSpentUsdc: roundTo(this.sessionSpentMicro / MICRO_UNIT, 6),
-      auditRemainingUsdc: roundTo(Math.max(0, this.maxPerAuditMicro - this.auditSpentMicro) / MICRO_UNIT, 6),
+      auditRemainingUsdc: roundTo(Math.max(0, this.maxPerAuditMicro - auditSpentMicro) / MICRO_UNIT, 6),
       sessionRemainingUsdc: roundTo(Math.max(0, this.maxSessionMicro - this.sessionSpentMicro) / MICRO_UNIT, 6),
       totalAuthorizations: this.totalAuthorizations,
       currentAuditId: this.currentAuditId,
@@ -560,7 +613,35 @@ export class CoinGeckoX402Client {
       client.register(SOLANA_CAIP2, scheme);
     }
 
-    this._x402FetchCache = x402FetchMod.wrapFetchWithPayment(this.fetchImpl, client);
+    const maxPerAuditMicro = this.budgetGuard.maxPerAuditMicro;
+    const guardedFetch = async (url, init) => {
+      const res = await this.fetchImpl(url, init);
+      if (res && res.status === 402) {
+        const hdr =
+          res.headers?.get?.('payment-required') ??
+          res.headers?.get?.('x-payment-required') ??
+          '';
+        if (hdr) {
+          const decoded = decodePaymentRequiredHeader(hdr, { probedLive: true });
+          if (decoded.microUsdc > maxPerAuditMicro) {
+            throw new BudgetExceededError(
+              `Live x402 402 challenge amount ($${decoded.amountUsdc.toFixed(4)}) exceeds maxPerAuditUsdc ($${(maxPerAuditMicro / MICRO_UNIT).toFixed(4)})`,
+              {
+                scope: 'audit',
+                requestedUsdc: decoded.amountUsdc,
+                spentUsdc: this.budgetGuard.getAuditSpentUsdc(),
+                capUsdc: roundTo(maxPerAuditMicro / MICRO_UNIT, 6),
+                remainingUsdc: 0,
+                context: String(url),
+              },
+            );
+          }
+        }
+      }
+      return res;
+    };
+
+    this._x402FetchCache = x402FetchMod.wrapFetchWithPayment(guardedFetch, client);
     return this._x402FetchCache;
   }
 
@@ -600,8 +681,8 @@ export class CoinGeckoX402Client {
       const data = opts.fixtureData ?? this._resolveFixtureForPath(normalized);
       const rawText = JSON.stringify(data);
       const fetchedAt = new Date().toISOString();
-      if (opts.enforceBudget) {
-        this.budgetGuard.authorize(probe.challenge.amountUsdc, normalized);
+      if (opts.enforceBudget === true) {
+        this.budgetGuard.authorize(probe.challenge.amountUsdc, normalized, opts.auditId);
       }
       return {
         data,
@@ -617,7 +698,7 @@ export class CoinGeckoX402Client {
           status: 200,
           latencyMs: Math.max(1, Date.now() - started),
           rawSha256: sha256Hex(rawText),
-          costUsdc: opts.enforceBudget ? probe.challenge.amountUsdc : 0,
+          costUsdc: opts.enforceBudget === true ? probe.challenge.amountUsdc : 0,
           simulatedX402CostUsdc: probe.challenge.amountUsdc || STANDARD_X402_CALL_COST_USDC,
           challenge: probe.challenge,
           paymentProof: {
@@ -632,10 +713,36 @@ export class CoinGeckoX402Client {
 
     // 2. Live x402 Solana USDC micropayment mode
     if (requestedMode === X402_MODES.X402) {
+      const auditId = opts.auditId;
       const probe = await this.probeX402Challenge(normalized, { offline: false });
       const callCost = probe.challenge?.amountUsdc ?? STANDARD_X402_CALL_COST_USDC;
+      const maxPerAuditUsdc = roundTo(this.budgetGuard.maxPerAuditMicro / MICRO_UNIT, 6);
+      if (!Number.isFinite(callCost) || callCost < 0) {
+        throw new X402ProtocolError('Invalid x402 challenge payment amount', { amountUsdc: callCost });
+      }
+      if (callCost > maxPerAuditUsdc) {
+        throw new BudgetExceededError(
+          `Decoded x402 challenge amount ($${callCost.toFixed(4)}) exceeds maxPerAuditUsdc ($${maxPerAuditUsdc.toFixed(4)})`,
+          {
+            scope: 'audit',
+            requestedUsdc: roundTo(callCost, 6),
+            spentUsdc: this.budgetGuard.getAuditSpentUsdc(auditId),
+            capUsdc: maxPerAuditUsdc,
+            remainingUsdc: roundTo(Math.max(0, maxPerAuditUsdc - this.budgetGuard.getAuditSpentUsdc(auditId)), 6),
+            context: normalized,
+          },
+        );
+      }
       // Check hard caps BEFORE attempting any wallet signing!
-      this.budgetGuard.authorize(callCost, normalized);
+      this.budgetGuard.authorize(callCost, normalized, auditId);
+      let refunded = false;
+      let settled = false;
+      const refundOnce = () => {
+        if (!refunded && !settled) {
+          refunded = true;
+          this.budgetGuard.refund(callCost, auditId);
+        }
+      };
       try {
         const payFetch = await this._loadLiveX402Fetch();
         const res = await fetchWithTimeout(
@@ -645,8 +752,13 @@ export class CoinGeckoX402Client {
           this.timeoutMs,
         );
         const rawText = await res.text();
+        const paymentRespHeader =
+          res.headers?.get?.('payment-response') ?? res.headers?.get?.('x-payment-response') ?? '';
+        if (res.ok || paymentRespHeader) {
+          settled = true;
+        }
         if (!res.ok) {
-          this.budgetGuard.refund(callCost);
+          refundOnce();
           throw new UpstreamDataError(`CoinGecko x402 returned HTTP ${res.status}`, {
             status: res.status,
             url: x402Url,
@@ -654,8 +766,6 @@ export class CoinGeckoX402Client {
           });
         }
         const data = JSON.parse(rawText);
-        const paymentRespHeader =
-          res.headers.get('payment-response') ?? res.headers.get('x-payment-response') ?? '';
         const decodedProof = decodePaymentResponseHeader(paymentRespHeader);
         return {
           data,
@@ -689,8 +799,11 @@ export class CoinGeckoX402Client {
           },
         };
       } catch (err) {
-        if (err instanceof BudgetExceededError) throw err;
-        this.budgetGuard.refund(callCost);
+        if (err instanceof BudgetExceededError) {
+          refundOnce();
+          throw err;
+        }
+        refundOnce();
         // If user explicitly forced x402 mode (not auto), surface the protocol error
         if (opts.mode === X402_MODES.X402 || this.config.mode === X402_MODES.X402) {
           throw err;
@@ -903,7 +1016,7 @@ export class CoinGeckoX402Client {
    * @param {{ mintOrQuery?: string, fixtureId?: string, mode?: string, offline?: boolean, auditId?: string, enforceBudget?: boolean }} params
    */
   async fetchAuditBundle(params = {}) {
-    const auditId = params.auditId ?? `aud_${crypto.randomBytes(4).toString('hex')}`;
+    const auditId = params.auditId ?? `aud_${crypto.randomBytes(6).toString('hex')}`;
     this.budgetGuard.beginAudit(auditId);
 
     const explicitFixture = params.fixtureId ? getFixtureById(params.fixtureId) : null;
@@ -918,7 +1031,8 @@ export class CoinGeckoX402Client {
     const callOpts = {
       mode: useFixture ? X402_MODES.FIXTURE : params.mode,
       offline: useFixture,
-      enforceBudget: Boolean(params.enforceBudget),
+      enforceBudget: params.enforceBudget === true,
+      auditId,
     };
 
     const wireEntries = [];
@@ -960,7 +1074,19 @@ export class CoinGeckoX402Client {
     } else {
       const searchRes = await this.searchSolanaPools(queryStr, callOpts);
       wireEntries.push(searchRes.wireEntry);
-      const firstPool = Array.isArray(searchRes.data?.data) ? searchRes.data.data[0] : null;
+      const poolsList = Array.isArray(searchRes.data?.data) ? searchRes.data.data : [];
+      const includedTokens = new Map();
+      for (const item of Array.isArray(searchRes.data?.included) ? searchRes.data.included : []) {
+        if (item?.type === 'token' && item?.id) includedTokens.set(item.id, item);
+      }
+      const qLower = queryStr.toLowerCase();
+      const exactMatchPool = poolsList.find((p) => {
+        const baseRelId = p?.relationships?.base_token?.data?.id ?? '';
+        const incSym = String(includedTokens.get(baseRelId)?.attributes?.symbol ?? '').trim().toLowerCase();
+        const nameSym = String(p?.attributes?.name ?? '').split('/')[0].trim().toLowerCase();
+        return incSym === qLower || nameSym === qLower;
+      });
+      const firstPool = exactMatchPool ?? poolsList[0] ?? null;
       const extracted = firstPool ? extractBaseTokenAddress(firstPool) : '';
       if (!extracted) {
         throw new UpstreamDataError(`No Solana DEX pool found matching "${queryStr}"`, {

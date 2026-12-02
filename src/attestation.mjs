@@ -52,6 +52,7 @@ export function canonicalJson(value) {
  */
 export function buildCanonicalReceiptPayload(receipt) {
   const provenanceDigest = sha256Hex(canonicalJson(receipt?.provenance ?? {}));
+  const reasonsDigest = sha256Hex(canonicalJson(receipt?.reasons ?? []));
   const wireDigests = Array.isArray(receipt?.wireEntries)
     ? receipt.wireEntries.map((w) => ({
         id: w?.id ?? '',
@@ -71,7 +72,14 @@ export function buildCanonicalReceiptPayload(receipt) {
     : [];
 
   const alpenglow = receipt?.alpenglowTelemetry ?? null;
-  const finalizedSlot = alpenglow?.finalizedSlot ? Number(alpenglow.finalizedSlot) : null;
+  const rawSlot = alpenglow?.finalizedSlot;
+  const finalizedSlot =
+    rawSlot !== null &&
+    rawSlot !== undefined &&
+    Number.isFinite(Number(rawSlot)) &&
+    Number(rawSlot) > 0
+      ? Math.round(Number(rawSlot))
+      : null;
   const validUntilSlot =
     finalizedSlot !== null ? finalizedSlot + DEFAULT_PASSPORT_TTL_SLOTS : null;
 
@@ -94,6 +102,7 @@ export function buildCanonicalReceiptPayload(receipt) {
     primaryPool: receipt?.primaryPool ?? null,
     heliusForensics: receipt?.heliusForensics ?? null,
     checks: checkDigests,
+    reasonsDigest,
     provenanceDigest,
     wireDigests,
   };
@@ -196,6 +205,7 @@ export function signAuditReceipt(receipt, keypair) {
     validUntilSlot: payloadObj.validUntilSlot,
     finalizedBlockhash: payloadObj.finalizedBlockhash,
     ttlSlots: payloadObj.finalizedSlot !== null ? DEFAULT_PASSPORT_TTL_SLOTS : null,
+    reasonsDigest: payloadObj.reasonsDigest,
     provenanceDigest: payloadObj.provenanceDigest,
     receiptSha256,
     signatureB64,
@@ -207,13 +217,18 @@ export function signAuditReceipt(receipt, keypair) {
  * Check whether a slot-bound Alpenglow Clearing Passport is still fresh against
  * the current finalized Solana slot.
  *
+ * Derives `finalizedSlot` and `validUntilSlot` from `buildCanonicalReceiptPayload(receipt)`
+ * (never trusting unauthenticated `attestation.validUntilSlot`) and fails closed
+ * whenever the live finalized slot is unavailable.
+ *
  * @param {any} receipt
- * @param {number|null} currentFinalizedSlot
+ * @param {number|null|undefined} currentFinalizedSlot
  */
 export function checkPassportFreshness(receipt, currentFinalizedSlot) {
+  const payloadObj = buildCanonicalReceiptPayload(receipt);
+  const finalizedSlot = payloadObj.finalizedSlot;
+  const validUntilSlot = payloadObj.validUntilSlot;
   const att = receipt?.attestation ?? null;
-  const finalizedSlot = att?.finalizedSlot ?? null;
-  const validUntilSlot = att?.validUntilSlot ?? null;
 
   if (finalizedSlot === null || validUntilSlot === null) {
     return {
@@ -221,27 +236,52 @@ export function checkPassportFreshness(receipt, currentFinalizedSlot) {
       fresh: true,
       finalizedSlot: null,
       validUntilSlot: null,
-      currentFinalizedSlot: currentFinalizedSlot ?? null,
+      currentFinalizedSlot:
+        typeof currentFinalizedSlot === 'number' && Number.isFinite(currentFinalizedSlot)
+          ? Math.round(currentFinalizedSlot)
+          : null,
       slotsRemaining: null,
       reason: 'Certificate is not slot-bound (offline/legacy mode).',
     };
   }
 
-  if (!Number.isFinite(Number(currentFinalizedSlot))) {
+  if (
+    currentFinalizedSlot === null ||
+    currentFinalizedSlot === undefined ||
+    typeof currentFinalizedSlot !== 'number' ||
+    !Number.isFinite(currentFinalizedSlot) ||
+    currentFinalizedSlot <= 0
+  ) {
     return {
       slotBound: true,
-      fresh: true,
+      fresh: false,
       finalizedSlot,
       validUntilSlot,
       currentFinalizedSlot: null,
-      slotsRemaining: validUntilSlot - finalizedSlot,
-      reason: `Slot-bound to finalized slot #${finalizedSlot} (TTL until #${validUntilSlot}).`,
+      slotsRemaining: null,
+      reason: `UNVERIFIABLE: Live finalized Solana slot unavailable — failing closed on slot-bound passport (#${finalizedSlot}..#${validUntilSlot}).`,
     };
   }
 
-  const cur = Math.round(Number(currentFinalizedSlot));
+  const cur = Math.round(currentFinalizedSlot);
   const slotsRemaining = validUntilSlot - cur;
-  const fresh = cur <= validUntilSlot;
+  const attSlotTampered = Boolean(
+    att &&
+      typeof att === 'object' &&
+      ((att.finalizedSlot ?? null) !== finalizedSlot ||
+        (att.validUntilSlot ?? null) !== validUntilSlot),
+  );
+  const fresh = !attSlotTampered && cur <= validUntilSlot;
+
+  let reason;
+  if (attSlotTampered) {
+    reason = `TAMPERED: Attestation slot metadata disagrees with signed canonical payload (#${finalizedSlot}..#${validUntilSlot}).`;
+  } else if (fresh) {
+    reason = `FRESH: ${slotsRemaining} Alpenglow slot(s) remaining before passport expires (#${validUntilSlot}).`;
+  } else {
+    reason = `EXPIRED: Passport expired ${Math.abs(slotsRemaining)} slot(s) ago (validUntilSlot #${validUntilSlot} < current #${cur}) — re-audit before executing swap!`;
+  }
+
   return {
     slotBound: true,
     fresh,
@@ -249,9 +289,7 @@ export function checkPassportFreshness(receipt, currentFinalizedSlot) {
     validUntilSlot,
     currentFinalizedSlot: cur,
     slotsRemaining,
-    reason: fresh
-      ? `FRESH: ${slotsRemaining} Alpenglow slot(s) remaining before passport expires (#${validUntilSlot}).`
-      : `EXPIRED: Passport expired ${Math.abs(slotsRemaining)} slot(s) ago (validUntilSlot #${validUntilSlot} < current #${cur}) — re-audit before executing swap!`,
+    reason,
   };
 }
 
@@ -259,7 +297,7 @@ export function checkPassportFreshness(receipt, currentFinalizedSlot) {
  * Construct a ready-to-bundle Solana Execution Envelope pairing:
  * 1. Native Solana `Ed25519SigVerify` precompile instruction bytes (exact 16-byte header + 64B sig + 32B pubkey + compact attested message)
  * 2. Solana `Memo` program cryptographic clearing receipt anchor
- * 3. Guarded Jupiter swap execution specification (refused on BLOCK)
+ * 3. Guarded Jupiter swap execution specification (refused on BLOCK or expired passport)
  *
  * Allows a Treasury Signer Agent or Squads policy to verify Zoll's Ed25519
  * Clearing Passport atomically inside the Solana swap transaction itself.
@@ -267,10 +305,16 @@ export function checkPassportFreshness(receipt, currentFinalizedSlot) {
  * @param {any} receipt
  * @param {any} jupiterGuard
  * @param {ReturnType<typeof loadOrCreateAttestationKeypair>} [keypair]
+ * @param {{ freshness?: ReturnType<typeof checkPassportFreshness>|null }} [options]
  */
-export function buildSolanaEd25519SwapEnvelope(receipt, jupiterGuard, keypair = null) {
+export function buildSolanaEd25519SwapEnvelope(
+  receipt,
+  jupiterGuard,
+  keypair = null,
+  options = {},
+) {
+  const { freshness = null } = options && typeof options === 'object' ? options : {};
   const att = receipt?.attestation ?? null;
-  const allowed = Boolean(jupiterGuard?.allowed && receipt?.verdict !== 'BLOCK');
   if (!att || !att.publicKeySpkiB64) {
     return {
       ok: false,
@@ -279,19 +323,37 @@ export function buildSolanaEd25519SwapEnvelope(receipt, jupiterGuard, keypair = 
     };
   }
 
+  if (!keypair?.privateKey) {
+    return {
+      ok: false,
+      allowed: false,
+      error: 'Signing keypair required',
+    };
+  }
+
+  const isBlocked = receipt?.verdict === 'BLOCK' || !jupiterGuard?.allowed;
+  const isExpired = Boolean(freshness && freshness.fresh === false);
+  const allowed = Boolean(!isBlocked && !isExpired);
+
   const spkiDer = Buffer.from(att.publicKeySpkiB64, 'base64');
   const pubkey32 = spkiDer.subarray(spkiDer.length - 32);
 
-  // Compact on-chain message signed for the Solana Ed25519SigVerify precompile (fits easily in tx MTU!)
-  const slotStr = att.finalizedSlot ?? 0;
-  const expStr = att.validUntilSlot ?? 0;
-  const compactMsg = `zoll:v1|${receipt.auditId}|${receipt.verdict}|${receipt.token?.address || 'unknown'}|maxUsd=${receipt.approvedOrderUsd}|slipBps=${jupiterGuard?.dynamicSlippageBps ?? receipt.maxSlippageBps}|slot=${slotStr}|exp=${expStr}|sha=${String(att.receiptSha256 || '').slice(0, 24)}`;
+  // Derive slot bounds from canonical payload so forged attestation metadata cannot leak into precompile bytes
+  const payloadObj = buildCanonicalReceiptPayload(receipt);
+  const slotStr = payloadObj.finalizedSlot ?? 0;
+  const expStr = payloadObj.validUntilSlot ?? 0;
+  const fullSha = String(att.receiptSha256 || '');
+  const inMint = jupiterGuard?.inputMint || '';
+  const slipPart =
+    receipt.verdict === 'BLOCK'
+      ? ''
+      : `|slipBps=${jupiterGuard?.dynamicSlippageBps ?? receipt.maxSlippageBps}`;
+
+  // Compact on-chain message signed for the Solana Ed25519SigVerify precompile (fits easily in 1232B tx MTU)
+  const compactMsg = `zoll:v1|${receipt.auditId}|${receipt.verdict}|inMint=${inMint}|${receipt.token?.address || 'unknown'}|maxUsd=${receipt.approvedOrderUsd}${slipPart}|slot=${slotStr}|exp=${expStr}|sha=${fullSha}`;
   const msgBytes = Buffer.from(compactMsg, 'utf8');
 
-  // If signing keypair is provided, sign the compact on-chain message directly; otherwise reference receipt sig
-  const sig64 = keypair?.privateKey
-    ? crypto.sign(null, msgBytes, keypair.privateKey)
-    : Buffer.from(att.signatureB64, 'base64').subarray(0, 64);
+  const sig64 = crypto.sign(null, msgBytes, keypair.privateKey);
 
   // Exact Solana Ed25519SigVerify precompile instruction binary layout:
   // [0] num_signatures (u8=1), [1] padding (u8=0)
@@ -314,22 +376,53 @@ export function buildSolanaEd25519SwapEnvelope(receipt, jupiterGuard, keypair = 
 
   const ed25519IxData = Buffer.concat([header, sig64, pubkey32, msgBytes]);
 
-  // Verify our generated Solana precompile payload directly with Node's Ed25519 verifier when keypair signed it
+  // Verify our generated Solana precompile payload directly with Node's Ed25519 verifier
   const publicKeyObj = crypto.createPublicKey({ key: spkiDer, format: 'der', type: 'spki' });
-  const precompileSignatureVerified = keypair?.privateKey
-    ? crypto.verify(null, msgBytes, publicKeyObj, sig64)
-    : false;
+  const precompileSignatureVerified =
+    publicKeyObj.asymmetricKeyType === 'ed25519' &&
+    crypto.verify(null, msgBytes, publicKeyObj, sig64);
 
-  const memoText = `zoll:v1:${receipt.auditId}:${receipt.verdict}:slot=${slotStr}:exp=${expStr}:sha=${String(att.receiptSha256 || '').slice(0, 16)}:key=${att.keyId}`;
+  const memoText = `zoll:v1:${receipt.auditId}:${receipt.verdict}:slot=${slotStr}:exp=${expStr}:sha=${fullSha}:key=${att.keyId}`;
+
+  let swapInstruction;
+  if (allowed) {
+    swapInstruction = {
+      index: 2,
+      role: 'GUARDED_JUPITER_SWAP',
+      programId: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+      inputMint: jupiterGuard.inputMint,
+      outputMint: jupiterGuard.outputMint,
+      approvedInputUsd: jupiterGuard.approvedOrderUsd,
+      dynamicSlippageBps: jupiterGuard.dynamicSlippageBps,
+      quoteSource: jupiterGuard.quote?.source ?? 'jupiter_live',
+      quoteUrl: jupiterGuard.quote?.quoteUrl ?? null,
+    };
+  } else if (isBlocked) {
+    swapInstruction = {
+      index: 2,
+      role: 'SWAP_REFUSED_HARD_BLOCK',
+      programId: null,
+      reason: jupiterGuard?.reason ?? 'Hard BLOCK veto — no Jupiter swap instruction emitted.',
+    };
+  } else {
+    swapInstruction = {
+      index: 2,
+      role: 'SWAP_REFUSED_EXPIRED_PASSPORT',
+      programId: null,
+      reason:
+        freshness?.reason ||
+        'Alpenglow Clearing Passport expired or unverifiable — re-audit before executing swap.',
+    };
+  }
 
   return {
     ok: true,
     allowed,
     verdict: receipt.verdict,
     auditId: receipt.auditId,
-    finalizedSlot: att.finalizedSlot,
-    validUntilSlot: att.validUntilSlot,
-    finalizedBlockhash: att.finalizedBlockhash,
+    finalizedSlot: payloadObj.finalizedSlot,
+    validUntilSlot: payloadObj.validUntilSlot,
+    finalizedBlockhash: payloadObj.finalizedBlockhash,
     precompileSignatureVerified,
     instructions: [
       {
@@ -351,36 +444,32 @@ export function buildSolanaEd25519SwapEnvelope(receipt, jupiterGuard, keypair = 
         dataUtf8: memoText,
         dataBase64: Buffer.from(memoText, 'utf8').toString('base64'),
       },
-      allowed
-        ? {
-            index: 2,
-            role: 'GUARDED_JUPITER_SWAP',
-            programId: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
-            inputMint: jupiterGuard.inputMint,
-            outputMint: jupiterGuard.outputMint,
-            approvedInputUsd: jupiterGuard.approvedOrderUsd,
-            dynamicSlippageBps: jupiterGuard.dynamicSlippageBps,
-            quoteSource: jupiterGuard.quote?.source ?? 'jupiter_live',
-            quoteUrl: jupiterGuard.quote?.quoteUrl ?? null,
-          }
-        : {
-            index: 2,
-            role: 'SWAP_REFUSED_HARD_BLOCK',
-            programId: null,
-            reason: jupiterGuard?.reason ?? 'Hard BLOCK veto — no Jupiter swap instruction emitted.',
-          },
+      swapInstruction,
     ],
   };
 }
 
 /**
  * Cryptographically verify an Ed25519-signed AuditReceipt.
- * Recomputes the canonical payload, SHA-256 provenance digest, receipt SHA-256,
- * keyId derivation, and Ed25519 signature over the exact canonical bytes.
+ * Recomputes the canonical payload, SHA-256 provenance digest, reasons digest,
+ * slot-TTL metadata binding, receipt SHA-256, keyId derivation, optional trusted
+ * key pinning, and Ed25519 signature over the exact canonical bytes.
  *
  * @param {any} receipt
+ * @param {{ trustedPublicKeySpkiB64?: string, trustedKeyId?: string }} [options]
  */
-export function verifyAuditReceipt(receipt) {
+export function verifyAuditReceipt(receipt, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const trustedPublicKeySpkiB64 =
+    typeof opts.trustedPublicKeySpkiB64 === 'string' && opts.trustedPublicKeySpkiB64.trim()
+      ? opts.trustedPublicKeySpkiB64.trim()
+      : null;
+  const trustedKeyId =
+    typeof opts.trustedKeyId === 'string' && opts.trustedKeyId.trim()
+      ? opts.trustedKeyId.trim()
+      : null;
+  const trustedKeyPinned = Boolean(trustedPublicKeySpkiB64 || trustedKeyId);
+
   const att = receipt?.attestation ?? null;
   if (!att || typeof att !== 'object') {
     return {
@@ -388,6 +477,9 @@ export function verifyAuditReceipt(receipt) {
       algorithm: 'Ed25519',
       keyId: null,
       keyIdMatch: false,
+      trustedKeyPinned,
+      trustedKeyMatch: trustedKeyPinned ? false : null,
+      slotMetadataMatch: false,
       provenanceDigestMatch: false,
       receiptSha256Match: false,
       signatureValid: false,
@@ -401,6 +493,9 @@ export function verifyAuditReceipt(receipt) {
       algorithm: att.algorithm ?? 'unknown',
       keyId: att.keyId ?? null,
       keyIdMatch: false,
+      trustedKeyPinned,
+      trustedKeyMatch: trustedKeyPinned ? false : null,
+      slotMetadataMatch: false,
       provenanceDigestMatch: false,
       receiptSha256Match: false,
       signatureValid: false,
@@ -419,11 +514,49 @@ export function verifyAuditReceipt(receipt) {
       type: 'spki',
     });
 
+    if (publicKey.asymmetricKeyType !== 'ed25519') {
+      return {
+        valid: false,
+        algorithm: 'Ed25519',
+        keyId: att.keyId ?? null,
+        derivedKeyId,
+        keyIdMatch: false,
+        trustedKeyPinned,
+        trustedKeyMatch: trustedKeyPinned ? false : null,
+        slotMetadataMatch: false,
+        provenanceDigestMatch: false,
+        receiptSha256Match: false,
+        signatureValid: false,
+        reason: `INVALID KEY TYPE: Expected Ed25519 public key (got ${publicKey.asymmetricKeyType ?? 'unknown'}).`,
+      };
+    }
+
+    let trustedKeyMatch = trustedKeyPinned ? true : null;
+    if (trustedPublicKeySpkiB64) {
+      const trustedSpkiDer = Buffer.from(trustedPublicKeySpkiB64, 'base64');
+      const expectedTrustedKeyId = sha256Hex(trustedSpkiDer).slice(0, 16);
+      const spkiMatches =
+        spkiDer.length === trustedSpkiDer.length &&
+        crypto.timingSafeEqual(spkiDer, trustedSpkiDer);
+      if (!spkiMatches || derivedKeyId !== expectedTrustedKeyId) {
+        trustedKeyMatch = false;
+      }
+    }
+    if (trustedKeyId) {
+      if (derivedKeyId !== trustedKeyId || att.keyId !== trustedKeyId) {
+        trustedKeyMatch = false;
+      }
+    }
+
     const payloadObj = buildCanonicalReceiptPayload(receipt);
     const canonical = canonicalJson(payloadObj);
     const computedReceiptSha256 = sha256Hex(canonical);
     const provenanceDigestMatch = payloadObj.provenanceDigest === att.provenanceDigest;
     const receiptSha256Match = computedReceiptSha256 === att.receiptSha256;
+    const slotMetadataMatch =
+      (att.finalizedSlot ?? null) === payloadObj.finalizedSlot &&
+      (att.validUntilSlot ?? null) === payloadObj.validUntilSlot &&
+      (att.finalizedBlockhash ?? null) === payloadObj.finalizedBlockhash;
 
     const sigBuf = Buffer.from(String(att.signatureB64), 'base64');
     const signatureValid = crypto.verify(
@@ -433,14 +566,27 @@ export function verifyAuditReceipt(receipt) {
       sigBuf,
     );
 
-    const valid = Boolean(keyIdMatch && provenanceDigestMatch && receiptSha256Match && signatureValid);
-    let reason = 'Ed25519 signature, receipt SHA-256, and provenance digest verified cleanly.';
-    if (!provenanceDigestMatch) {
-      reason = 'TAMPERED: Provenance digest mismatch (one or more CoinGecko/Helius metrics were altered after signing).';
-    } else if (!receiptSha256Match) {
-      reason = 'TAMPERED: Clearing Certificate canonical SHA-256 mismatch (verdict, risk score, or order cap was altered after signing).';
+    const trustedOk = !trustedKeyPinned || trustedKeyMatch === true;
+    const valid = Boolean(
+      trustedOk &&
+        keyIdMatch &&
+        slotMetadataMatch &&
+        provenanceDigestMatch &&
+        receiptSha256Match &&
+        signatureValid,
+    );
+
+    let reason = 'Ed25519 signature, slot-TTL metadata, receipt SHA-256, and provenance digest verified cleanly.';
+    if (!trustedOk) {
+      reason = 'UNTRUSTED KEY: Receipt Ed25519 public key or keyId does not match pinned Zoll attestation key.';
     } else if (!keyIdMatch) {
       reason = 'INVALID KEY: Attestation keyId does not match Ed25519 public key.';
+    } else if (!slotMetadataMatch) {
+      reason = 'TAMPERED: Attestation slot-TTL metadata (finalizedSlot, validUntilSlot, or finalizedBlockhash) does not match signed canonical payload.';
+    } else if (!provenanceDigestMatch) {
+      reason = 'TAMPERED: Provenance digest mismatch (one or more CoinGecko/Helius metrics were altered after signing).';
+    } else if (!receiptSha256Match) {
+      reason = 'TAMPERED: Clearing Certificate canonical SHA-256 mismatch (verdict, risk score, reasons, or order cap was altered after signing).';
     } else if (!signatureValid) {
       reason = 'INVALID SIGNATURE: Ed25519 cryptographic signature failed verification.';
     }
@@ -451,6 +597,9 @@ export function verifyAuditReceipt(receipt) {
       keyId: att.keyId,
       derivedKeyId,
       keyIdMatch,
+      trustedKeyPinned,
+      trustedKeyMatch,
+      slotMetadataMatch,
       provenanceDigestMatch,
       receiptSha256Match,
       signatureValid,
@@ -464,6 +613,9 @@ export function verifyAuditReceipt(receipt) {
       algorithm: 'Ed25519',
       keyId: att.keyId ?? null,
       keyIdMatch: false,
+      trustedKeyPinned,
+      trustedKeyMatch: trustedKeyPinned ? false : null,
+      slotMetadataMatch: false,
       provenanceDigestMatch: false,
       receiptSha256Match: false,
       signatureValid: false,

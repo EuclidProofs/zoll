@@ -1052,9 +1052,18 @@ export function runDeterministicAudit(input) {
   } else {
     verdict = VERDICTS.ALLOW;
     approvedOrderUsd = orderSizeUsd;
-    reasons.push(
-      `All ${checks.length} deterministic ${heliusSummary ? 'CoinGecko + Helius' : 'CoinGecko'} risk checks passed (${riskScore}/100) with ${formatBps(orderSlippageBps)} estimated impact.`,
-    );
+    const flaggedChecks = checks.filter((c) => c.status !== CHECK_STATUS.PASS);
+    if (flaggedChecks.length === 0) {
+      reasons.push(
+        `All ${checks.length} deterministic ${heliusSummary ? 'CoinGecko + Helius' : 'CoinGecko'} risk checks passed (${riskScore}/100) with ${formatBps(orderSlippageBps)} estimated impact.`,
+      );
+    } else {
+      const passedCount = checks.length - flaggedChecks.length;
+      const flaggedNames = flaggedChecks.map((c) => `${c.id} (${c.status})`).join(', ');
+      reasons.push(
+        `${passedCount}/${checks.length} deterministic checks passed (flagged: ${flaggedNames}) with composite score ${riskScore}/100 and ${formatBps(orderSlippageBps)} estimated impact.`,
+      );
+    }
   }
 
   let estimatedLossPreventedUsd = 0;

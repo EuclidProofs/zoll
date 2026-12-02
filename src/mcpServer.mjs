@@ -1,24 +1,18 @@
 /**
- * x402 Alpha Guard — Standards-Compliant Model Context Protocol (MCP) Server over stdio.
+ * Zoll (x402 Alpha Guard) — Standards-Compliant Model Context Protocol (MCP) Server.
  *
- * Implements JSON-RPC 2.0 over newline-delimited stdio with zero external dependencies:
- * - `initialize`
- * - `notifications/initialized`
- * - `ping`
- * - `tools/list`
- * - `tools/call`
- *
- * Exposes 4 grounded Solana CoinGecko x402 tools:
- * 1. `audit_solana_token`
- * 2. `scan_trending_solana_pools`
- * 3. `verify_memo_grounding`
- * 4. `get_x402_spend_ledger`
+ * Implements JSON-RPC 2.0 over newline-delimited stdio and Streamable HTTP (`POST /mcp`)
+ * with zero external dependencies:
+ * - `initialize`, `notifications/initialized`, `ping`
+ * - `tools/list`, `tools/call` (12 grounded Solana CoinGecko x402 + Helius + Alpenglow tools)
+ * - `resources/list`, `resources/read` (7 resources)
+ * - `prompts/list`, `prompts/get` (3 playbooks)
  */
 
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { roundTo, safeNum } from './types.mjs';
+import { isSolanaAddress, roundTo, safeNum } from './types.mjs';
 import { FIXTURE_IDS } from './fixtures.mjs';
 import { verifyMemoGrounding } from './groundingVerifier.mjs';
 import {
@@ -51,7 +45,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'audit_solana_token',
     description:
-      'Run a full dual-source CoinGecko x402 + Helius Solana Mainnet RPC 8-check pre-trade risk audit on a Solana token (mint address, symbol/pool query, or calibration specimen). Returns an unambiguous machine-actionable agentDirective (ALLOW / CAP_SIZE / BLOCK), an Ed25519-signed AuditReceipt with SHA-256 provenance, a 100% grounded research memo, grounding report, and guarded Jupiter execution quote.',
+      'Run a full dual-source CoinGecko x402 + Helius Solana Mainnet RPC + Alpenglow + Jupiter Round-Trip 10-check pre-trade risk audit on a Solana token (mint address, symbol/pool query, or calibration specimen). Returns an unambiguous machine-actionable agentDirective (ALLOW / CAP_SIZE / BLOCK), a slot-bound Ed25519-signed AuditReceipt with SHA-256 provenance, a 100% grounded research memo, grounding report, Alpenglow/vault telemetry, round-trip honeypot proof, execution envelope, and guarded Jupiter execution quote.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -63,7 +57,7 @@ export const MCP_TOOLS = Object.freeze([
           type: 'number',
           description: 'Intended trade size in USD (default 2500).',
           default: 2500,
-          minimum: 1,
+          minimum: 10,
           maximum: 10000000,
         },
         maxSlippageBps: {
@@ -86,6 +80,12 @@ export const MCP_TOOLS = Object.freeze([
         offline: {
           type: 'boolean',
           description: 'When true, executes deterministically offline using verified fixtures.',
+          default: false,
+        },
+        compact: {
+          type: 'boolean',
+          description:
+            'When true, trims repeated wire endpoint/SHA-256 metadata from receipt.provenance (referencing wireId in top-level wireEntries) and omits duplicate receipt.wireEntries to reduce context size. Note: verify compact receipts by auditId via verify_signed_receipt({ auditId }) rather than passing the trimmed receiptJson directly.',
           default: false,
         },
       },
@@ -160,14 +160,13 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'inspect_spl_contract',
     description:
-      'Run a zero-x402-cost live Helius Solana Mainnet RPC forensic inspection on any SPL / Token-2022 mint: checks mintAuthority, freezeAuthority, Token-2022 permanentDelegate, transferFeeBps, transferHook, and Top-1/Top-5/Top-10 holder concentration with SHA-256 response digest. Ideal as a free honeypot pre-check before spending $0.015 on a full CoinGecko x402 audit.',
+      'Run a zero-x402-cost live Helius Solana Mainnet RPC forensic inspection on any SPL / Token-2022 mint: checks mintAuthority, freezeAuthority, Token-2022 permanentDelegate, transferFeeBps, transferHook, and Top-1/Top-5/Top-10 holder concentration with SHA-256 response digest. Ideal as a free honeypot pre-check before spending $0.015 on a full CoinGecko x402 audit. Resolve ticker symbols to a base58 mintAddress via search_solana_pools first (or pass fixtureId).',
     inputSchema: {
       type: 'object',
-      required: ['mintAddress'],
       properties: {
         mintAddress: {
           type: 'string',
-          description: 'Solana base58 SPL / Token-2022 mint address.',
+          description: 'Solana base58 SPL / Token-2022 mint address (required unless fixtureId is provided).',
         },
         fixtureId: {
           type: 'string',
@@ -261,7 +260,7 @@ export const MCP_TOOLS = Object.freeze([
   {
     name: 'sweep_trending_alpha',
     description:
-      'Autonomous Top-N Trending Solana Pool Sweep: scans live CoinGecko trending pools, picks the top candidates up to maxAudits (1-5) within BudgetGuard, runs full 8-check CoinGecko + Helius audits with Ed25519 certificates, and buckets them into SAFE_TO_TRADE (ALLOW), CAPPED (CAP_SIZE), and REJECTED_TRAPS (BLOCK).',
+      'Autonomous Top-N Trending Solana Pool Sweep: scans live CoinGecko trending pools, picks the top candidates up to maxAudits (1-5) within BudgetGuard, runs full 10-check CoinGecko + Helius + Alpenglow + Round-Trip audits with Ed25519 certificates, and buckets them into SAFE_TO_TRADE (ALLOW), CAPPED (CAP_SIZE), and REJECTED_TRAPS (BLOCK).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -418,8 +417,8 @@ export const MCP_RESOURCES = Object.freeze([
   },
   {
     uri: 'zoll://policy/thresholds',
-    name: 'Deterministic 8-Check Customs Rulebook',
-    description: 'Exact check weights, verdict thresholds (ALLOW / CAP_SIZE / BLOCK), hard-veto triggers (SPL Freeze Auth, Token-2022 Permanent Delegate, thin-pool wash-churn), and AMM slippage formula.',
+    name: 'Deterministic 10-Check Customs Rulebook',
+    description: 'Exact 10-check weights (with dynamic normalization), verdict thresholds (ALLOW / CAP_SIZE / BLOCK), hard-veto triggers (SPL Freeze Auth, Token-2022 Permanent Delegate, Alpenglow Ghost Liquidity Pull, Round-Trip Honeypot, thin-pool wash-churn), and AMM slippage formula.',
     mimeType: 'application/json',
   },
   {
@@ -439,7 +438,7 @@ export const MCP_RESOURCES = Object.freeze([
 export const MCP_PROMPTS = Object.freeze([
   {
     name: 'pre_trade_due_diligence',
-    description: 'Full 4-step institutional Solana pre-trade clearance workflow (Helius SPL pre-check -> 8-check Zoll audit -> Ed25519 seal check -> Hallucination Polygraph gate).',
+    description: 'Full 4-step institutional Solana pre-trade clearance workflow (resolve mint -> Helius SPL pre-check -> 10-check Zoll audit -> Ed25519 seal & Hallucination Polygraph gate).',
     arguments: [
       { name: 'mintOrQuery', description: 'Solana token mint address or ticker symbol', required: true },
       { name: 'orderSizeUsd', description: 'Intended order size in USD (e.g. 5000)', required: false },
@@ -518,12 +517,58 @@ function makeToolResult(payload, isError = false, extraMarkdown = '') {
   };
 }
 
+function buildCompactReceiptView(receipt) {
+  const compactProvenance = {};
+  for (const [k, entry] of Object.entries(receipt?.provenance || {})) {
+    compactProvenance[k] = {
+      key: entry.key,
+      label: entry.label,
+      value: entry.value,
+      formatted: entry.formatted,
+      unit: entry.unit,
+      jsonPointer: entry.jsonPointer,
+      wireId: entry.wireId,
+    };
+  }
+  const { wireEntries: _dupWire, ...rest } = receipt || {};
+  return {
+    ...rest,
+    provenance: compactProvenance,
+    compactMode: true,
+  };
+}
+
+function sanitizePromptArg(value, fallback, maxLen = 64) {
+  if (value === undefined || value === null) return fallback;
+  const cleaned = String(value)
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, ' ')
+    .replace(/["`\\]/g, '')
+    .trim()
+    .slice(0, maxLen);
+  return cleaned || fallback;
+}
+
+function sanitizeAuditIdPromptArg(value, fallback = 'latest') {
+  if (value === undefined || value === null) return fallback;
+  const cleaned = String(value)
+    .replace(/[^A-Za-z0-9_-]/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+function sanitizeNumericPromptArg(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(fallback);
+  return String(Math.max(min, Math.min(max, Math.round(n))));
+}
+
 async function executeToolCall(name, rawArgs, ctx) {
   const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
 
   if (name === 'audit_solana_token') {
     const mintOrQuery =
       args.mintOrQuery ?? args.mint ?? args.query ?? args.token ?? '';
+    // Ignore untrusted auditId and never allow enforceBudget: false
     const audit = await runFullAudit(
       {
         mintOrQuery,
@@ -532,30 +577,39 @@ async function executeToolCall(name, rawArgs, ctx) {
         mode: args.mode,
         fixtureId: args.fixtureId,
         offline: args.offline,
+        ...(args.enforceBudget === true ? { enforceBudget: true } : {}),
       },
       ctx,
     );
     const brief = audit.agentDirective
       ? { agentDirective: audit.agentDirective, agentSummaryMarkdown: audit.agentSummaryMarkdown }
       : buildAgentBrief(audit);
+    const isCompact = Boolean(args.compact);
+    const receiptPayload = isCompact ? buildCompactReceiptView(audit.receipt) : audit.receipt;
 
     return makeToolResult(
       {
         agentDirective: brief.agentDirective,
+        agentSummaryMarkdown: brief.agentSummaryMarkdown,
         auditId: audit.auditId,
         auditedAt: audit.auditedAt,
         mode: audit.mode,
+        compact: isCompact,
         verdict: audit.receipt.verdict,
         riskScore: audit.receipt.riskScore,
         approvedOrderUsd: audit.receipt.approvedOrderUsd,
         estimatedLossPreventedUsd: audit.receipt.estimatedLossPreventedUsd,
         token: audit.receipt.token,
         heliusForensics: audit.receipt.heliusForensics ?? null,
+        alpenglowTelemetry: audit.alpenglowTelemetry ?? audit.receipt.alpenglowTelemetry ?? null,
+        vaultDiff: audit.vaultDiff ?? audit.receipt.vaultDiff ?? null,
+        roundTripHoneypot: audit.roundTripHoneypot ?? audit.receipt.roundTripHoneypot ?? null,
         attestation: audit.receipt.attestation ?? null,
+        executionEnvelope: audit.executionEnvelope ?? null,
         memo: audit.memo,
         grounding: audit.grounding,
         jupiterGuard: audit.jupiterGuard,
-        receipt: audit.receipt,
+        receipt: receiptPayload,
         wireEntries: audit.wireEntries,
         ledgerSummary: audit.ledgerSummary,
       },
@@ -625,7 +679,24 @@ async function executeToolCall(name, rawArgs, ctx) {
     const mintAddress = String(args.mintAddress ?? args.mint ?? '').trim();
     const fixtureId = args.fixtureId ? String(args.fixtureId).trim() : undefined;
     if (!mintAddress && !fixtureId) {
-      return makeToolResult({ ok: false, error: 'mintAddress (or fixtureId) is required' }, true);
+      return makeToolResult(
+        {
+          ok: false,
+          error:
+            'mintAddress (valid base58 Solana mint) or fixtureId is required. Resolve ticker symbols via search_solana_pools first.',
+        },
+        true,
+      );
+    }
+    if (!fixtureId && !isSolanaAddress(mintAddress)) {
+      return makeToolResult(
+        {
+          ok: false,
+          code: 'INVALID_MINT_ADDRESS',
+          error: `Invalid Solana mintAddress "${mintAddress.slice(0, 64)}": expected a 32-44 char base58 SPL mint address. Resolve tickers via search_solana_pools({ query: "${mintAddress.slice(0, 32)}" }) first, or pass a valid fixtureId.`,
+        },
+        true,
+      );
     }
     if (!ctx.helius) {
       return makeToolResult({ ok: false, error: 'Helius RPC forensics client is not initialized' }, true);
@@ -643,13 +714,13 @@ async function executeToolCall(name, rawArgs, ctx) {
 
     return makeToolResult(
       {
-        ok: true,
+        ok: Boolean(forensics.available),
         costUsdc: 0,
         honeypotFlags,
         contractClean: Boolean(forensics.available && honeypotFlags.length === 0),
         ...forensics,
       },
-      false,
+      !forensics.available,
     );
   }
 
@@ -882,13 +953,19 @@ async function executeToolCall(name, rawArgs, ctx) {
       return makeToolResult({ ok: false, error: `No stored audit found for auditId "${reqId}"` }, true);
     }
 
-    const envelope =
-      stored.executionEnvelope ||
-      buildSolanaEd25519SwapEnvelope(stored.receipt, stored.jupiterGuard, ctx.attestationKeypair);
+    const isOfflineReceipt = Boolean(ctx.client.config.offline || stored.mode === 'fixture');
     const curTelemetry = ctx.helius
-      ? await ctx.helius.fetchAlpenglowTelemetry({ offline: Boolean(args.offline || ctx.client.config.offline) })
+      ? await ctx.helius
+          .fetchAlpenglowTelemetry({ offline: isOfflineReceipt })
+          .catch(() => null)
       : null;
     const freshness = checkPassportFreshness(stored.receipt, curTelemetry?.finalizedSlot ?? null);
+    const envelope = buildSolanaEd25519SwapEnvelope(
+      stored.receipt,
+      stored.jupiterGuard,
+      ctx.attestationKeypair,
+      { freshness },
+    );
 
     return makeToolResult(
       {
@@ -989,7 +1066,10 @@ async function executeToolCall(name, rawArgs, ctx) {
       );
     }
 
-    const verification = verifyAuditReceipt(receipt);
+    const verification = verifyAuditReceipt(receipt, {
+      trustedPublicKeySpkiB64: ctx.attestationKeypair?.publicKeySpkiB64,
+      trustedKeyId: ctx.attestationKeypair?.keyId,
+    });
     return makeToolResult(
       {
         ok: true,
@@ -1094,9 +1174,12 @@ export async function handleMcpMessage(rawMessage, ctx) {
     const promptName = typeof msg.params?.name === 'string' ? msg.params.name.trim() : '';
     const promptArgs = msg.params?.arguments && typeof msg.params.arguments === 'object' ? msg.params.arguments : {};
     if (promptName === 'pre_trade_due_diligence') {
-      const target = promptArgs.mintOrQuery || 'JUP';
-      const size = promptArgs.orderSizeUsd || '5000';
-      const slip = promptArgs.maxSlippageBps || '150';
+      const target = sanitizePromptArg(promptArgs.mintOrQuery, 'JUP', 64);
+      const size = sanitizeNumericPromptArg(promptArgs.orderSizeUsd, 5000, 10, 10_000_000);
+      const slip = sanitizeNumericPromptArg(promptArgs.maxSlippageBps, 150, 10, 5000);
+      const step1 = isSolanaAddress(target)
+        ? `1. Call inspect_spl_contract({ mintAddress: "${target}" }) first for a free ($0 x402) Helius SPL/Token-2022 honeypot check.`
+        : `1. Resolve the ticker "${target}" to a base58 Solana mintAddress by calling search_solana_pools({ query: "${target}" }), then call inspect_spl_contract({ mintAddress }) for a free ($0 x402) Helius SPL/Token-2022 honeypot check.`;
       return makeRpcSuccess(id, {
         description: 'Institutional 4-step Zoll Solana pre-trade clearance workflow.',
         messages: [
@@ -1104,15 +1187,15 @@ export async function handleMcpMessage(rawMessage, ctx) {
             role: 'user',
             content: {
               type: 'text',
-              text: `Run full Zoll pre-trade due diligence on ${target} for a $${size} USD trade (max slippage ${slip} bps):\n1. Call inspect_spl_contract first for a free Helius SPL/Token-2022 honeypot check.\n2. Call audit_solana_token({ mintOrQuery: "${target}", orderSizeUsd: ${size}, maxSlippageBps: ${slip} }).\n3. Call verify_signed_receipt on the returned certificate to confirm Ed25519 integrity.\n4. Before replying, validate every numeric figure in your summary with verify_memo_grounding and follow agentDirective.recommendedAction strictly.`,
+              text: `Run full Zoll 10-check pre-trade due diligence on ${target} for a $${size} USD trade (max slippage ${slip} bps):\n${step1}\n2. Call audit_solana_token({ mintOrQuery: "${target}", orderSizeUsd: ${size}, maxSlippageBps: ${slip} }).\n3. Call verify_signed_receipt on the returned certificate to confirm Ed25519 integrity against Zoll's trusted key.\n4. Before replying, validate every numeric figure in your summary with verify_memo_grounding and follow agentDirective.recommendedAction strictly.`,
             },
           },
         ],
       });
     }
     if (promptName === 'sweep_solana_trending_safely') {
-      const size = promptArgs.orderSizeUsd || '2500';
-      const maxAudits = promptArgs.maxAudits || '3';
+      const size = sanitizeNumericPromptArg(promptArgs.orderSizeUsd, 2500, 10, 10_000_000);
+      const maxAudits = sanitizeNumericPromptArg(promptArgs.maxAudits, 3, 1, 5);
       return makeRpcSuccess(id, {
         description: 'Autonomous trending Solana pool sweep within BudgetGuard.',
         messages: [
@@ -1127,7 +1210,7 @@ export async function handleMcpMessage(rawMessage, ctx) {
       });
     }
     if (promptName === 'verify_and_execute_handoff') {
-      const auditId = promptArgs.auditId || 'latest';
+      const auditId = sanitizeAuditIdPromptArg(promptArgs.auditId, 'latest');
       return makeRpcSuccess(id, {
         description: 'Wallet-signer agent cryptographic handoff verification.',
         messages: [
@@ -1135,7 +1218,7 @@ export async function handleMcpMessage(rawMessage, ctx) {
             role: 'user',
             content: {
               type: 'text',
-              text: `Before signing any Jupiter swap for audit ${auditId}:\n1. Call verify_signed_receipt({ auditId: "${auditId}" }) and abort unless valid === true.\n2. Confirm agentDirective.canExecuteSwap === true and cap swap input strictly to approvedOrderUsd and dynamicSlippageBps.\n3. Confirm zero ungrounded claims via verify_memo_grounding.`,
+              text: `Before signing any Jupiter swap for audit ${auditId}:\n1. Call verify_signed_receipt({ auditId: "${auditId}" }) and abort unless valid === true and trustedKeyMatch === true.\n2. Call build_verified_swap_envelope({ auditId: "${auditId}" }) and abort unless freshness.fresh === true and envelope.allowed === true (reject SWAP_REFUSED_EXPIRED_PASSPORT or SWAP_REFUSED_HARD_BLOCK).\n3. Confirm agentDirective.canExecuteSwap === true, bundle ix[0] (Ed25519SigVerify) + ix[1] (Memo) + ix[2] (Guarded Jupiter Swap), and cap swap input strictly to approvedOrderUsd and dynamicSlippageBps.\n4. Confirm zero ungrounded claims via verify_memo_grounding.`,
             },
           },
         ],
@@ -1191,6 +1274,7 @@ export async function handleMcpMessage(rawMessage, ctx) {
     if (uri === 'zoll://policy/thresholds') {
       const policy = {
         schema: CLEARING_CERT_SCHEMA,
+        checksCount: 10,
         verdictThresholds: {
           ALLOW: 'riskScore < 35 AND orderSlippageBps <= maxSlippageBps AND zero hard vetoes',
           CAP_SIZE: '35 <= riskScore < 70 OR orderSlippageBps > maxSlippageBps (caps input to maxSafeClipUsd)',
@@ -1203,6 +1287,8 @@ export async function handleMcpMessage(rawMessage, ctx) {
           'Blow-off reversal on thin liquidity (< $30,000)',
           'Helius RPC: Token-2022 Permanent Delegate on pool < $1,000,000',
           'Helius RPC: Active SPL Freeze Authority on thin (< $500,000) or high-churn (>= 8x) pool',
+          'Alpenglow Vault Sync: Ghost liquidity pull (> 30% on-chain finalized vault drain vs CoinGecko indexed reserve)',
+          'Round-Trip Honeypot Proof: No reverse Sell route back to USDC or >= 45% Buy->Sell round-trip friction loss',
         ],
         checkWeights: {
           liquidity_fdv: 0.24,
@@ -1213,7 +1299,11 @@ export async function handleMcpMessage(rawMessage, ctx) {
           community_security: 0.12,
           helius_spl_authority: 0.16,
           helius_holder_concentration: 0.12,
+          alpenglow_vault_sync: 0.10,
+          roundtrip_honeypot: 0.14,
         },
+        weightNormalizationNote:
+          'Raw check weights (sum = 1.52 across all 10 checks) are dynamically normalized by totalWeight = sum(active check weights) so composite riskScore stays strictly within [0, 100] whether 6, 8, or 10 checks run.',
         ammSlippageFormula: 'impactBps = min(10000, (orderUsd / (reserveUsd / 2 + orderUsd)) * 10000)',
       };
       return makeRpcSuccess(id, {

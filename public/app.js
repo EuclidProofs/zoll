@@ -430,7 +430,7 @@ function renderVerdictHero(audit) {
   els.verdictTokenMeta.textContent = `Mint: ${shortAddr(token.address, 8, 6)} · Pool: ${pool.name || '—'} · DEX: ${pool.dexId || '—'} · Price: ${fmtUsd(token.priceUsd)}`;
   els.verdictRationale.textContent = Array.isArray(receipt.reasons) && receipt.reasons.length > 0
     ? receipt.reasons.join(' ')
-    : 'Deterministic 6-check audit completed.';
+    : 'Deterministic 10-check audit completed.';
 
   // 20-segment Braun/Teenage Engineering hardware LED bar
   const litCount = score <= 0 ? 0 : Math.min(20, Math.max(1, Math.round(score / 5)));
@@ -544,7 +544,7 @@ function renderJupiterGuard(jg, symbol) {
 }
 
 /* ============================================================================
-   RENDER: 6-CHECK RISK MATRIX (CLICKABLE PROVENANCE PILLS)
+   RENDER: 10-CHECK RISK MATRIX (CLICKABLE PROVENANCE PILLS)
    ============================================================================ */
 
 function renderRiskMatrix(receipt) {
@@ -1536,12 +1536,12 @@ async function openAgentMcpDossier() {
       <div class="proof-k mono">MARKDOWN CLEARING BRIEF (CONTENT[1] FOR LLM CONTEXT)</div>
       <pre class="mcp-pre">${escapeHtml(data.agentSummaryMarkdown || '')}</pre>
 
-      <div class="proof-k mono">MCP SERVER CONFIG (10 TOOLS · 6 RESOURCES · 3 PROMPTS)</div>
+      <div class="proof-k mono">MCP SERVER CONFIG (12 TOOLS · 7 RESOURCES · 3 PROMPTS)</div>
       <pre class="mcp-pre">${escapeHtml(JSON.stringify(data.mcpConfigSnippet, null, 2))}</pre>
     `;
   } catch {
     els.drawerContent.innerHTML = `
-      <div class="proof-k mono">MCP SERVER CONFIG (10 TOOLS · 6 RESOURCES · 3 PROMPTS)</div>
+      <div class="proof-k mono">MCP SERVER CONFIG (12 TOOLS · 7 RESOURCES · 3 PROMPTS)</div>
       <pre class="mcp-pre">${escapeHtml(JSON.stringify({ mcpServers: { zoll: { url: `${window.location.origin}/mcp`, command: 'node', args: ['src/mcpServer.mjs'] } } }, null, 2))}</pre>
       <div class="empty-state mono">Run any pool audit to inspect the live machine-actionable MCP JSON-RPC response payload here.</div>
     `;
@@ -1843,7 +1843,7 @@ function bindEvents() {
 
   els.refreshTrendingBtn.addEventListener('click', () => loadTrending());
 
-  // Click-to-Prove metric pills (both in 6-check matrix & provenance index)
+  // Click-to-Prove metric pills (both in 10-check matrix & provenance index)
   document.addEventListener('click', (e) => {
     const pill = e.target.closest('.metric-pill');
     if (!pill || !pill.dataset.metricKey) return;

@@ -184,6 +184,13 @@ export class SpendLedger {
       receipt?.auditId ||
       `aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 
+    if (this.auditsById.has(auditId)) {
+      const err = new Error(`Audit ID "${auditId}" already exists in ledger (write-once policy)`);
+      err.code = 'AUDIT_ID_CONFLICT';
+      err.statusCode = 409;
+      throw err;
+    }
+
     const verdictRaw = String(receipt?.verdict || auditRecord?.verdict || 'BLOCK').toUpperCase();
     const verdict =
       verdictRaw === 'ALLOW' || verdictRaw === 'CAP_SIZE' || verdictRaw === 'BLOCK'
