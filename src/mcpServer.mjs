@@ -353,6 +353,43 @@ export const MCP_TOOLS = Object.freeze([
     },
   },
   {
+    name: 'inspect_rwa_and_perp_oracle',
+    description:
+      'Zero-x402-cost ($0) Cross-Venue RWA & Perp Oracle: cross-references any Solana token or tokenized stock (e.g. NVDAx, TSLAx, AAPLx, SOL, JUP, WIF, BONK, XAUT) against CoinGecko /rwas/markets, CoinGecko /derivatives/underlyings, and Hyperliquid Free Public API (Main Crypto Perps + HIP-3 xyz Equity/RWA Perps) for oracle/mark price, spot depeg, 1h/APR funding rates, basis, and open interest. Omit symbol to fetch the live Tokenized Stock + Hyperliquid Perp board.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        symbol: {
+          type: 'string',
+          description: 'Optional token or tokenized-stock ticker (e.g. "NVDAx", "TSLAx", "SOL", "JUP"). Omit to return the cross-venue RWA & Hyperliquid board.',
+        },
+        spotPriceUsd: {
+          type: 'number',
+          description: 'Optional Solana DEX spot price in USD to compute exact spot-vs-oracle depeg %.',
+          minimum: 0,
+        },
+        assetType: {
+          type: 'string',
+          enum: ['stock', 'all'],
+          description: 'When symbol is omitted, filter CoinGecko RWAs by "stock" (default) or "all".',
+          default: 'stock',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max rows when returning the board (1-30, default 12).',
+          default: 12,
+          minimum: 1,
+          maximum: 30,
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'verify_memo_grounding',
     description:
       'Adversarial Hallucination Grounding Gate: verify every numeric claim in an AI research memo against an AuditReceipt cryptographic provenance map (provided as receiptJson or resolved by auditId).',
@@ -1012,6 +1049,28 @@ async function executeToolCall(name, rawArgs, ctx) {
     );
   }
 
+  if (name === 'inspect_rwa_and_perp_oracle') {
+    if (!ctx.rwaPerp) {
+      return makeToolResult({ ok: false, error: 'RWA/Perp oracle client not initialized' }, true);
+    }
+    const offline = Boolean(args.offline || ctx.client.config.offline);
+    const symbol = typeof args.symbol === 'string' ? args.symbol.trim() : '';
+    if (symbol) {
+      const lookup = await ctx.rwaPerp.lookupAsset({
+        symbol,
+        spotPriceUsd: safeNum(args.spotPriceUsd, 0),
+        offline,
+      });
+      return makeToolResult({ ok: true, ...lookup }, false);
+    }
+    const board = await ctx.rwaPerp.fetchRwaAndPerpBoard({
+      assetType: args.assetType === 'all' ? 'all' : 'stock',
+      limit: safeNum(args.limit, 12),
+      offline,
+    });
+    return makeToolResult(board, false);
+  }
+
   if (name === 'verify_memo_grounding') {
     const memoText = args.memoText;
     if (typeof memoText !== 'string' || !memoText.trim()) {
@@ -1323,6 +1382,7 @@ export async function handleMcpMessage(rawMessage, ctx) {
           'Helius RPC: Active SPL Freeze Authority on thin (< $500,000) or high-churn (>= 8x) pool',
           'Alpenglow Vault Sync: Ghost liquidity pull (> 30% on-chain finalized vault drain vs CoinGecko indexed reserve)',
           'Round-Trip Honeypot Proof: No reverse Sell route back to USDC or >= 45% Buy->Sell round-trip friction loss',
+          'RWA / Tokenized Stock Oracle Depeg: >= 10% Solana spot divergence from CoinGecko RWA or Hyperliquid HIP-3 oracle',
         ],
         checkWeights: {
           liquidity_fdv: 0.24,
@@ -1335,9 +1395,10 @@ export async function handleMcpMessage(rawMessage, ctx) {
           helius_holder_concentration: 0.12,
           alpenglow_vault_sync: 0.10,
           roundtrip_honeypot: 0.14,
+          rwa_perp_oracle: 0.10,
         },
         weightNormalizationNote:
-          'Raw check weights (sum = 1.52 across all 10 checks) are dynamically normalized by totalWeight = sum(active check weights) so composite riskScore stays strictly within [0, 100] whether 6, 8, or 10 checks run.',
+          'Raw check weights (sum = 1.62 across all 11 checks) are dynamically normalized by totalWeight = sum(active check weights) so composite riskScore stays strictly within [0, 100] whether 6, 8, 10, or 11 checks run.',
         ammSlippageFormula: 'impactBps = min(10000, (orderUsd / (reserveUsd / 2 + orderUsd)) * 10000)',
       };
       return makeRpcSuccess(id, {

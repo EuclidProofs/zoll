@@ -166,6 +166,7 @@ export function runDeterministicAudit(input) {
     solPriceData,
     heliusData = null,
     roundTripData = null,
+    rwaPerpData = null,
     wireEntries = [],
     orderSizeUsd: rawOrderSize = 5000,
     maxSlippageBps: rawMaxSlip = 100,
@@ -591,6 +592,7 @@ export function runDeterministicAudit(input) {
   let alpenglowTelemetry = null;
   let vaultDiffSummary = null;
   let roundTripSummary = null;
+  let rwaPerpSummary = null;
 
   if (heliusData && heliusData.available) {
     const heliusWire = {
@@ -992,6 +994,180 @@ export function runDeterministicAudit(input) {
   }
 
   // ---------------------------------------------------------------------------
+  // CHECK 11: RWA & Perp Cross-Venue Oracle (CoinGecko RWA/Derivatives + Hyperliquid, weight 0.10)
+  // ---------------------------------------------------------------------------
+  if (rwaPerpData && rwaPerpData.matched) {
+    const primaryOracleWire = rwaPerpData.wireEntries?.[0] ?? null;
+    const oracleWire = {
+      endpoint: primaryOracleWire?.x402Path ?? '/rwas+hyperliquid/oracle',
+      rawSha256: primaryOracleWire?.rawSha256 ?? sha256Hex(JSON.stringify(rwaPerpData)),
+      fetchedAt: primaryOracleWire?.fetchedAt ?? rwaPerpData.fetchedAt ?? auditedAt,
+      wireId: primaryOracleWire?.id ?? 'wire_rwa_perp_local',
+      paymentMode: rwaPerpData.source ?? 'live_coingecko_hyperliquid',
+    };
+
+    const m = rwaPerpData.metrics || {};
+    const hl = rwaPerpData.hyperliquid || null;
+    const rwa = rwaPerpData.rwa || null;
+    const cgD = rwaPerpData.coingeckoDerivatives || null;
+    const absDepeg = m.absSpotVsOracleDiffPct;
+    const hlFundingApr = m.hlFundingAprPct;
+    const absHlFundingApr = hlFundingApr !== null && hlFundingApr !== undefined ? Math.abs(hlFundingApr) : 0;
+    const absFundingSpread = m.absFundingSpreadAprPct ?? 0;
+    const oi1h = cgD?.oiChange1hPct ?? 0;
+    const oi24h = cgD?.oiChange24hPct ?? 0;
+
+    let oracleScore = 0;
+    if (absDepeg !== null && absDepeg !== undefined) {
+      if (rwaPerpData.isRwaToken && absDepeg >= 10) {
+        oracleScore = 96;
+        hardBlockReasons.push(
+          `RWA / Tokenized Stock depeg veto: Solana spot ${formatUsd(tokenPriceUsd)} diverges ${formatPct(m.spotVsOracleDiffPct, 2, true)} from ${rwa ? 'CoinGecko RWA' : 'Hyperliquid HIP-3'} oracle ${formatUsd(m.referencePriceUsd)}.`,
+        );
+      } else if (absDepeg >= 5) {
+        oracleScore += 62;
+      } else if (absDepeg >= 2) {
+        oracleScore += 28;
+      } else if (absDepeg >= 0.75) {
+        oracleScore += 8;
+      }
+    }
+
+    if (absHlFundingApr >= 150) oracleScore += 48;
+    else if (absHlFundingApr >= 50) oracleScore += 22;
+
+    if (absFundingSpread >= 40) oracleScore += 18;
+    if (oi1h <= -10 || oi24h <= -25) oracleScore += 20;
+    oracleScore = clampScore(oracleScore);
+
+    const oracleMetricKeys = [];
+    if (m.referencePriceUsd !== null && m.referencePriceUsd !== undefined) {
+      recordMetric(
+        'rwa_perp_reference_price_usd',
+        rwa ? 'RWA / Oracle Reference Price' : 'Perp Oracle Reference Price',
+        m.referencePriceUsd,
+        formatUsd(m.referencePriceUsd),
+        'usd',
+        oracleWire,
+        rwa ? '/rwas/markets/tokenized_market_data/current_price' : '/hyperliquid/oraclePx',
+      );
+      oracleMetricKeys.push('rwa_perp_reference_price_usd');
+    }
+    if (m.spotVsOracleDiffPct !== null && m.spotVsOracleDiffPct !== undefined) {
+      recordMetric(
+        'spot_vs_oracle_depeg_pct',
+        'Spot vs Oracle Depeg',
+        m.spotVsOracleDiffPct,
+        formatPct(m.spotVsOracleDiffPct, 2, true),
+        'pct',
+        oracleWire,
+        '/cross_venue/spotVsOracleDiffPct',
+      );
+      oracleMetricKeys.push('spot_vs_oracle_depeg_pct');
+    }
+    if (hl) {
+      recordMetric(
+        'hyperliquid_funding_apr_pct',
+        'Hyperliquid Funding (APR)',
+        hl.fundingAprPct,
+        formatPct(hl.fundingAprPct, 2, true),
+        'pct',
+        oracleWire,
+        '/hyperliquid/assetCtx/funding',
+      );
+      recordMetric(
+        'hyperliquid_open_interest_usd',
+        'Hyperliquid Open Interest',
+        hl.openInterestUsd,
+        formatUsd(hl.openInterestUsd),
+        'usd',
+        oracleWire,
+        '/hyperliquid/assetCtx/openInterest',
+      );
+      recordMetric(
+        'hyperliquid_basis_pct',
+        'Hyperliquid Mark-Oracle Basis',
+        hl.basisPct,
+        formatPct(hl.basisPct, 3, true),
+        'pct',
+        oracleWire,
+        '/hyperliquid/assetCtx/premium',
+      );
+      oracleMetricKeys.push(
+        'hyperliquid_funding_apr_pct',
+        'hyperliquid_open_interest_usd',
+        'hyperliquid_basis_pct',
+      );
+    }
+    if (cgD) {
+      recordMetric(
+        'coingecko_global_oi_usd',
+        'CoinGecko Global Perp OI',
+        cgD.openInterestUsd,
+        formatUsd(cgD.openInterestUsd),
+        'usd',
+        oracleWire,
+        '/derivatives/underlyings/open_interest',
+      );
+      recordMetric(
+        'coingecko_funding_apr_pct',
+        'CoinGecko Global Funding (APR)',
+        cgD.fundingAprPct,
+        formatPct(cgD.fundingAprPct, 2, true),
+        'pct',
+        oracleWire,
+        '/derivatives/underlyings/funding_rate',
+      );
+      oracleMetricKeys.push('coingecko_global_oi_usd', 'coingecko_funding_apr_pct');
+    }
+
+    rwaPerpSummary = {
+      matched: true,
+      source: rwaPerpData.source,
+      underlyingSymbol: rwaPerpData.underlyingSymbol,
+      isRwaToken: Boolean(rwaPerpData.isRwaToken),
+      rwa,
+      coingeckoDerivatives: cgD,
+      hyperliquid: hl,
+      metrics: m,
+    };
+
+    const parts = [];
+    if (rwa) {
+      parts.push(`CG RWA ${rwa.symbol} ref ${formatUsd(rwa.referencePriceUsd)}`);
+    }
+    if (hl) {
+      parts.push(
+        `HL ${hl.market} oracle ${formatUsd(hl.oraclePx)} (funding ${formatPct(hl.fundingAprPct, 1, true)} APR, OI ${formatUsd(hl.openInterestUsd)})`,
+      );
+    }
+    if (cgD) {
+      parts.push(`CG Global OI ${formatUsd(cgD.openInterestUsd)} (${formatPct(cgD.fundingAprPct, 1, true)} APR)`);
+    }
+    if (m.spotVsOracleDiffPct !== null && m.spotVsOracleDiffPct !== undefined) {
+      parts.push(`Spot depeg ${formatPct(m.spotVsOracleDiffPct, 2, true)}`);
+    }
+
+    checks.push({
+      id: 'rwa_perp_oracle',
+      name: rwaPerpData.isRwaToken ? 'RWA & Hyperliquid Oracle' : 'Perp & Hyperliquid Oracle',
+      status: statusFromScore(oracleScore),
+      score: oracleScore,
+      weight: 0.1,
+      summary: parts.join(' · ') + '.',
+      metrics: {
+        underlyingSymbol: rwaPerpData.underlyingSymbol,
+        isRwaToken: Boolean(rwaPerpData.isRwaToken),
+        ...(m.referencePriceUsd != null ? { rwa_perp_reference_price_usd: m.referencePriceUsd } : {}),
+        ...(m.spotVsOracleDiffPct != null ? { spot_vs_oracle_depeg_pct: m.spotVsOracleDiffPct } : {}),
+        ...(hl ? { hyperliquid_funding_apr_pct: hl.fundingAprPct, hyperliquid_open_interest_usd: hl.openInterestUsd, hyperliquid_basis_pct: hl.basisPct } : {}),
+        ...(cgD ? { coingecko_global_oi_usd: cgD.openInterestUsd, coingecko_funding_apr_pct: cgD.fundingAprPct } : {}),
+      },
+      metricKeys: oracleMetricKeys,
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Composite Score, Verdict Policy & Loss-Prevented Calculation
   // ---------------------------------------------------------------------------
   const totalWeight = checks.reduce((sum, check) => sum + check.weight, 0) || 1;
@@ -1082,7 +1258,13 @@ export function runDeterministicAudit(input) {
   recordMetric('approved_order_usd', 'Approved Safe Order Size', approvedOrderUsd, formatUsd(approvedOrderUsd), 'usd', poolsWire, '/audit/approvedOrderUsd');
   recordMetric('estimated_loss_prevented_usd', 'Estimated Loss Prevented', estimatedLossPreventedUsd, formatUsd(estimatedLossPreventedUsd), 'usd', poolsWire, '/audit/estimatedLossPreventedUsd');
 
-  const x402WireEntries = (wireEntries ?? []).filter((w) => w?.sourceType !== 'helius_rpc');
+  const NON_X402_SOURCES = new Set([
+    'helius_rpc',
+    'coingecko_rwa',
+    'coingecko_derivatives',
+    'hyperliquid_api',
+  ]);
+  const x402WireEntries = (wireEntries ?? []).filter((w) => !NON_X402_SOURCES.has(w?.sourceType));
   const actualUsdcSpent = roundTo(
     x402WireEntries.reduce((s, w) => s + safeNum(w?.costUsdc, 0), 0),
     6,
@@ -1123,6 +1305,7 @@ export function runDeterministicAudit(input) {
     alpenglowTelemetry,
     vaultDiff: vaultDiffSummary,
     roundTripHoneypot: roundTripSummary,
+    rwaPerpOracle: rwaPerpSummary,
     checks,
     slippageCurve,
     reasons,

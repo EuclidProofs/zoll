@@ -48,6 +48,30 @@ export function generateGroundedMemo(receipt) {
     );
   }
 
+  if (receipt?.rwaPerpOracle?.matched) {
+    const rp = receipt.rwaPerpOracle;
+    const clauses = [];
+    if (p.rwa_perp_reference_price_usd) {
+      clauses.push(`reference oracle is ${fmt('rwa_perp_reference_price_usd')} [rwa_perp_reference_price_usd]`);
+    }
+    if (p.spot_vs_oracle_depeg_pct) {
+      clauses.push(`spot-vs-oracle depeg is ${fmt('spot_vs_oracle_depeg_pct')} [spot_vs_oracle_depeg_pct]`);
+    }
+    if (p.hyperliquid_funding_apr_pct && p.hyperliquid_open_interest_usd) {
+      clauses.push(
+        `Hyperliquid (${rp.hyperliquid?.market || rp.underlyingSymbol}) funding is ${fmt('hyperliquid_funding_apr_pct')} [hyperliquid_funding_apr_pct] APR with ${fmt('hyperliquid_open_interest_usd')} [hyperliquid_open_interest_usd] OI`,
+      );
+    }
+    if (p.coingecko_global_oi_usd) {
+      clauses.push(`CoinGecko global perp OI is ${fmt('coingecko_global_oi_usd')} [coingecko_global_oi_usd]`);
+    }
+    if (clauses.length > 0) {
+      lines.push(
+        `Cross-venue ${rp.isRwaToken ? 'RWA & Hyperliquid HIP-3' : 'Perp & Hyperliquid'} oracle (${rp.underlyingSymbol}): ${clauses.join('; ')}.`,
+      );
+    }
+  }
+
   return lines.join('\n\n');
 }
 
@@ -86,8 +110,8 @@ function preprocessMemoText(text) {
     maskRange(chars, m.index, m.index + m[0].length);
   }
 
-  // 4. Mask protocol labels (x402, v2, SHA-256, Token-2022, Top-10) and alphanumeric tickers
-  for (const m of text.matchAll(/\b(?:x402|v\d+(?:\.\d+)?|SHA-?256|CAIP-?2|JSON-?RPC\s*2\.0|(?:spl-)?token-?2022|top-?(?:1|5|10|20))\b/gi)) {
+  // 4. Mask protocol labels (x402, v2, SHA-256, Token-2022, HIP-3, Top-10) and alphanumeric tickers
+  for (const m of text.matchAll(/\b(?:x402|v\d+(?:\.\d+)?|SHA-?256|CAIP-?2|HIP-?3|JSON-?RPC\s*2\.0|(?:spl-)?token-?2022|top-?(?:1|5|10|20))\b/gi)) {
     maskRange(chars, m.index, m.index + m[0].length);
   }
 

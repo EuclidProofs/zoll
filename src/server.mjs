@@ -27,6 +27,7 @@ import {
 import { FIXTURE_IDS } from './fixtures.mjs';
 import { CoinGeckoX402Client } from './x402Client.mjs';
 import { HeliusForensicsClient } from './heliusClient.mjs';
+import { RwaPerpOracleClient } from './rwaPerpClient.mjs';
 import {
   buildSolanaEd25519SwapEnvelope,
   checkPassportFreshness,
@@ -217,6 +218,14 @@ export function createAppContext(options = {}) {
       ...(options.offline !== undefined ? { offline: options.offline } : {}),
     });
 
+  const rwaPerp =
+    options.rwaPerp ??
+    new RwaPerpOracleClient({
+      cgApiKey: client.config.apiKey,
+      cgKeyType: client.config.apiTier,
+      ...(options.rwaPerpOptions || {}),
+    });
+
   const ledger =
     options.ledger ??
     new SpendLedger({
@@ -235,6 +244,7 @@ export function createAppContext(options = {}) {
   return {
     client,
     helius,
+    rwaPerp,
     ledger,
     attestationKeypair,
     publicDir: path.resolve(options.publicDir || DEFAULT_PUBLIC_DIR),
@@ -430,8 +440,13 @@ export async function runFullAudit(params = {}, ctx) {
   );
   const solRefPriceUsd = safeNum(bundle.solPriceData?.solana?.usd, 180);
   const isOfflineAudit = bundle.effectiveMode === X402_MODES.FIXTURE || offline;
+  const resolvedSymbol = String(
+    bundle.tokenData?.data?.attributes?.symbol ||
+      (primaryPoolAttrs.name ? String(primaryPoolAttrs.name).split('/')[0].trim() : ''),
+  );
+  const resolvedName = String(bundle.tokenData?.data?.attributes?.name || '');
 
-  const [heliusData, roundTripData] = await Promise.all([
+  const [heliusData, roundTripData, rwaPerpData] = await Promise.all([
     ctx.helius
       ? ctx.helius.inspectMint(resolvedMint, {
           fixtureId: bundle.fixtureId,
@@ -450,11 +465,23 @@ export async function runFullAudit(params = {}, ctx) {
       fixtureId: bundle.fixtureId,
       offline: isOfflineAudit,
     }),
+    ctx.rwaPerp
+      ? ctx.rwaPerp
+          .lookupAsset({
+            symbol: resolvedSymbol,
+            name: resolvedName,
+            spotPriceUsd: indexedTokenPriceUsd,
+            offline: isOfflineAudit,
+          })
+          .catch(() => null)
+      : Promise.resolve(null),
   ]);
 
-  const combinedWireEntries = heliusData?.wireEntry
-    ? [...bundle.wireEntries, heliusData.wireEntry]
-    : [...bundle.wireEntries];
+  const combinedWireEntries = [
+    ...bundle.wireEntries,
+    ...(heliusData?.wireEntry ? [heliusData.wireEntry] : []),
+    ...(Array.isArray(rwaPerpData?.wireEntries) ? rwaPerpData.wireEntries : []),
+  ];
 
   const receipt = runDeterministicAudit({
     tokenData: bundle.tokenData,
@@ -462,6 +489,7 @@ export async function runFullAudit(params = {}, ctx) {
     solPriceData: bundle.solPriceData,
     heliusData,
     roundTripData,
+    rwaPerpData,
     wireEntries: combinedWireEntries,
     orderSizeUsd,
     maxSlippageBps,
@@ -522,6 +550,7 @@ export async function runFullAudit(params = {}, ctx) {
     alpenglowTelemetry: receipt.alpenglowTelemetry ?? null,
     vaultDiff: receipt.vaultDiff ?? null,
     roundTripHoneypot: receipt.roundTripHoneypot ?? null,
+    rwaPerpOracle: receipt.rwaPerpOracle ?? null,
     attestation: receipt.attestation ?? null,
     executionEnvelope,
     wireEntries: combinedWireEntries,
@@ -975,6 +1004,7 @@ export function createRequestHandler(ctx) {
           restEndpoints: {
             audit: `${origin}/api/audit`,
             trending: `${origin}/api/trending`,
+            rwaPerp: `${origin}/api/rwa-perp`,
             verifyReceipt: `${origin}/api/verify-receipt`,
             verifyMemo: `${origin}/api/verify-memo`,
             executionEnvelope: `${origin}/api/execution-envelope/latest`,
@@ -1231,6 +1261,35 @@ export function createRequestHandler(ctx) {
           compiledTransaction: compiled,
           simulation,
         });
+        return;
+      }
+
+      // 1e. GET /api/rwa-perp (CoinGecko RWA/Derivatives + Hyperliquid Main & HIP-3 xyz Perp Oracle)
+      if (method === 'GET' && pathname === '/api/rwa-perp') {
+        if (!ctx.rwaPerp) {
+          sendJson(req, res, 503, { ok: false, error: 'RWA/Perp oracle client unavailable' });
+          return;
+        }
+        const symbol = (parsedUrl.searchParams.get('symbol') || '').trim();
+        const nameParam = (parsedUrl.searchParams.get('name') || '').trim();
+        const spotPriceUsd = safeNum(parsedUrl.searchParams.get('spotPriceUsd'), 0);
+        const offline = parsedUrl.searchParams.get('offline') === 'true' || Boolean(ctx.client.config.offline);
+
+        if (symbol) {
+          const data = await ctx.rwaPerp.lookupAsset({
+            symbol,
+            name: nameParam,
+            spotPriceUsd,
+            offline,
+          });
+          sendJson(req, res, 200, { ok: true, ...data });
+          return;
+        }
+
+        const assetType = parsedUrl.searchParams.get('assetType') === 'all' ? 'all' : 'stock';
+        const limit = safeNum(parsedUrl.searchParams.get('limit'), 15);
+        const board = await ctx.rwaPerp.fetchRwaAndPerpBoard({ assetType, limit, offline });
+        sendJson(req, res, 200, board);
         return;
       }
 

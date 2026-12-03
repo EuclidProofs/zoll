@@ -1450,6 +1450,47 @@ input[type="number"] {
 .mini-stat span { font-size: 9.5px; color: var(--ink-muted); letter-spacing: 0.08em; }
 .mini-stat strong { font-size: 13px; }
 
+/* RWA & HYPERLIQUID PERP ORACLE STRIP */
+.btn-specimen-rwa {
+  border-color: var(--cobalt);
+  color: var(--cobalt);
+  background: var(--cobalt-soft);
+}
+.btn-specimen-rwa:hover {
+  background: var(--cobalt);
+  color: #ffffff;
+}
+
+.rwa-perp-band {
+  background: var(--paper-alt);
+}
+
+.rwa-perp-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  border: 1.5px solid var(--rule-strong);
+  background: var(--paper);
+}
+
+.rwa-cell {
+  padding: 7px 9px;
+  border-right: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rwa-cell:last-child { border-right: none; }
+.rwa-cell .rwa-k { font-size: 8.5px; letter-spacing: 0.08em; color: var(--ink-muted); }
+.rwa-cell .rwa-v { font-size: 11.5px; font-weight: 700; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rwa-cell .rwa-sub { font-size: 9.5px; color: var(--ink-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+@media (max-width: 980px) {
+  .rwa-perp-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rwa-cell { border-bottom: 1px solid var(--rule); }
+}
+
 /* ED25519 CRYPTOGRAPHIC CLEARING SEAL BAND */
 .seal-band {
   background: var(--paper-alt);

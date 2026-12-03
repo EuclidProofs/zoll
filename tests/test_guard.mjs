@@ -49,6 +49,12 @@ import {
   parseSimulationResult,
 } from '../src/heliusClient.mjs';
 import {
+  RwaPerpOracleClient,
+  computeCrossVenueOracleMetrics,
+  normalizeUnderlyingCandidates,
+  parseHyperliquidMetaAndCtxs,
+} from '../src/rwaPerpClient.mjs';
+import {
   SOLANA_ED25519_PROGRAM_ID,
   SOLANA_MEMO_PROGRAM_ID,
   base58Decode,
@@ -870,6 +876,7 @@ test('7a. MCP Server JSON-RPC 2.0 in-process lifecycle and all 4 grounded tools'
     'sweep_trending_alpha',
     'get_alpenglow_telemetry',
     'build_verified_swap_envelope',
+    'inspect_rwa_and_perp_oracle',
     'verify_memo_grounding',
     'verify_signed_receipt',
     'get_x402_spend_ledger',
@@ -1188,7 +1195,7 @@ test('7b. MCP Server live stdio subprocess framing emits clean JSON-RPC 2.0 on s
   assert.equal(responses[0].id, 101);
   assert.equal(responses[0].result.serverInfo.name, 'zoll');
   assert.equal(responses[1].id, 102);
-  assert.equal(responses[1].result.tools.length, 12);
+  assert.equal(responses[1].result.tools.length, 13);
   assert.equal(responses[2].id, 103);
   const parsedAudit = JSON.parse(responses[2].result.content[0].text);
   assert.equal(parsedAudit.verdict, 'ALLOW');
@@ -1442,7 +1449,7 @@ test('10. Ed25519 Clearing Certificate signing detects verdict & provenance tamp
 
   const mcpInfoRes = await dispatchHttp(server, { method: 'GET', url: '/mcp' });
   assert.equal(mcpInfoRes.statusCode, 200);
-  assert.equal(mcpInfoRes.json.tools.length, 12);
+  assert.equal(mcpInfoRes.json.tools.length, 13);
   assert.equal(mcpInfoRes.json.resources.length, 7);
   assert.equal(mcpInfoRes.json.prompts.length, 3);
 
@@ -1453,7 +1460,7 @@ test('10. Ed25519 Clearing Certificate signing detects verdict & provenance tamp
   });
   assert.equal(mcpPostRes.statusCode, 200);
   assert.equal(mcpPostRes.json.id, 77);
-  assert.equal(mcpPostRes.json.result.tools.length, 12);
+  assert.equal(mcpPostRes.json.result.tools.length, 13);
 });
 
 test('11. Live Jupiter slippage ladder fetches 5-point multi-pool quotes in parallel and handles partial no-route gracefully', async () => {
@@ -1576,8 +1583,8 @@ test('12. Alpenglow Votor telemetry, Ghost Liquidity vault diff, Round-Trip Hone
     body: { fixtureId: 'healthy_liquid', orderSizeUsd: 2500, maxSlippageBps: 150 },
   });
   assert.equal(auditRes.statusCode, 200);
-  assert.equal(auditRes.json.receipt.checks.length, 10, 'Expected all 10 deterministic checks (6 CG + 2 Helius + Alpenglow + Round-Trip)');
-  assert.equal(auditRes.json.grounding.passed, true, `10-check memo must pass 100% grounding gate: ${JSON.stringify(auditRes.json.grounding.ungroundedClaims)}`);
+  assert.equal(auditRes.json.receipt.checks.length, 11, 'Expected all 11 deterministic checks (6 CG + 2 Helius + Alpenglow + Round-Trip + RWA/Hyperliquid Perp)');
+  assert.equal(auditRes.json.grounding.passed, true, `11-check memo must pass 100% grounding gate: ${JSON.stringify(auditRes.json.grounding.ungroundedClaims)}`);
   assert.ok(auditRes.json.receipt.attestation.finalizedSlot > 0);
   assert.equal(auditRes.json.receipt.attestation.ttlSlots, 25);
 
@@ -2371,4 +2378,234 @@ test('20. Zero-dep Solana v0 Ed25519SigVerify tx compiler, tamper rejection, and
   assert.equal(mcpSimData.envelope.compiledTransaction.version, 'v0');
   assert.equal(mcpSimData.simulation.simulated, false);
   assert.equal(mcpSimData.simulation.mode, 'offline');
+});
+
+test('21. CoinGecko RWA/Derivatives + Hyperliquid (Main & HIP-3 xyz) Oracle Check #11, depeg veto, HTTP /api/rwa-perp & MCP Tool #13', async () => {
+  // 1. Underlying symbol normalization for tokenized stocks & Solana wrappers
+  const nvdaNorm = normalizeUnderlyingCandidates('NVDAx', 'NVIDIA xStock');
+  assert.equal(nvdaNorm.primary, 'NVDA');
+  assert.equal(nvdaNorm.looksLikeRwaWrapper, true);
+  assert.ok(nvdaNorm.candidates.includes('NVDA'));
+
+  const tslaOn = normalizeUnderlyingCandidates('TSLAon', 'Ondo Tesla');
+  assert.equal(tslaOn.primary, 'TSLA');
+  assert.equal(tslaOn.looksLikeRwaWrapper, true);
+
+  const solNorm = normalizeUnderlyingCandidates('wSOL', 'Wrapped SOL');
+  assert.equal(solNorm.primary, 'SOL');
+  assert.equal(solNorm.looksLikeRwaWrapper, false);
+
+  const bonkNorm = normalizeUnderlyingCandidates('BONK', 'Bonk');
+  assert.ok(bonkNorm.candidates.includes('KBONK'));
+
+  // 2. Parse Hyperliquid Main & HIP-3 xyz metaAndAssetCtxs
+  const hlXyzParsed = parseHyperliquidMetaAndCtxs(
+    [
+      { universe: [{ name: 'xyz:NVDA', maxLeverage: 20 }] },
+      [
+        {
+          funding: '0.00000625',
+          openInterest: '2000000',
+          dayNtlVlm: '190000000',
+          premium: '-0.0005',
+          oraclePx: '150.20',
+          markPx: '150.15',
+          midPx: '150.15',
+        },
+      ],
+    ],
+    'xyz',
+  );
+  assert.equal(hlXyzParsed.length, 1);
+  assert.equal(hlXyzParsed[0].ticker, 'NVDA');
+  assert.equal(hlXyzParsed[0].isHip3Rwa, true);
+  assert.equal(hlXyzParsed[0].fundingAprPct, 5.48);
+  assert.equal(hlXyzParsed[0].openInterestUsd, 300_300_000);
+
+  // 3. Mocked CoinGecko RWA/Derivatives + Hyperliquid live fetch (with secret redaction check)
+  const secretCgKey = 'CG-super-secret-rwa-key-999';
+  const mockFetch = async (url, init) => {
+    const u = String(url);
+    if (u.includes('/rwas/markets')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([
+            {
+              id: 'nvidia',
+              symbol: 'nvda',
+              name: 'Nvidia',
+              asset_type: 'stock',
+              tokenized_market_data: {
+                current_price: 150.39,
+                market_cap: 431_149_289,
+                total_volume: 126_224_562,
+                price_change_percentage_24h: -3.7,
+              },
+            },
+          ]),
+      };
+    }
+    if (u.includes('/derivatives/underlyings')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([
+            {
+              id: 'solana',
+              symbol: 'sol',
+              name: 'Solana',
+              underlying_type: 'coin',
+              current_price: 70.47,
+              price_change_percentage_24h: -2.5,
+              open_interest: 3_585_841_419,
+              open_interest_change_percentage_1h: -0.8,
+              open_interest_change_percentage_24h: -9.8,
+              funding_rate: 0.00527,
+              total_volume: 22_119_740_224,
+            },
+          ]),
+      };
+    }
+    const body = JSON.parse(String(init?.body || '{}'));
+    if (body.dex === 'xyz') {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify([
+            { universe: [{ name: 'xyz:NVDA', maxLeverage: 20 }] },
+            [
+              {
+                funding: '0.00000625',
+                openInterest: '2156952',
+                dayNtlVlm: '193722786',
+                premium: '-0.0005',
+                oraclePx: '150.21',
+                markPx: '150.19',
+                midPx: '150.15',
+              },
+            ],
+          ]),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify([
+          { universe: [{ name: 'SOL', maxLeverage: 20 }] },
+          [
+            {
+              funding: '-0.000015066',
+              openInterest: '4005287',
+              dayNtlVlm: '158720554',
+              premium: '-0.00068',
+              oraclePx: '70.481',
+              markPx: '70.433',
+              midPx: '70.4325',
+            },
+          ],
+        ]),
+    };
+  };
+
+  const client = new RwaPerpOracleClient({
+    cgApiKey: secretCgKey,
+    cgKeyType: 'pro',
+    fetchImpl: mockFetch,
+  });
+
+  const nvdaLookup = await client.lookupAsset({
+    symbol: 'NVDAx',
+    name: 'NVIDIA xStock',
+    spotPriceUsd: 150.24,
+  });
+  assert.equal(nvdaLookup.matched, true);
+  assert.equal(nvdaLookup.isRwaToken, true);
+  assert.equal(nvdaLookup.rwa.symbol, 'NVDA');
+  assert.equal(nvdaLookup.hyperliquid.market, 'xyz:NVDA');
+  assert.ok(nvdaLookup.metrics.absSpotVsOracleDiffPct < 0.2);
+  assert.ok(!JSON.stringify(nvdaLookup).includes(secretCgKey), 'CoinGecko API key must never leak');
+
+  // Ticker-colliding microcap ($0.0005 meme named "SOL") must be suppressed, not given $3.5B SOL OI
+  const memeCollision = await client.lookupAsset({
+    symbol: 'SOL',
+    name: 'Fake Micro SOL Meme',
+    spotPriceUsd: 0.0005,
+  });
+  assert.equal(memeCollision.matched, false);
+  assert.equal(memeCollision.collisionSuppressed, true);
+
+  // 4. Risk Engine Check #11 HARD BLOCK on >=10% tokenized-stock RWA depeg + 100% Polygraph grounding
+  const { bundle } = await runFixtureAudit('healthy_liquid');
+  const depeggedTokenData = structuredClone(bundle.tokenData);
+  const depeggedPoolsData = structuredClone(bundle.poolsData);
+  depeggedTokenData.data.attributes.symbol = 'NVDAx';
+  depeggedTokenData.data.attributes.name = 'NVIDIA xStock';
+  depeggedTokenData.data.attributes.price_usd = '172.00'; // +14.4% above $150.39 RWA ref!
+  depeggedPoolsData.data[0].attributes.base_token_price_usd = '172.00';
+
+  const depegLookup = await client.lookupAsset({
+    symbol: 'NVDAx',
+    name: 'NVIDIA xStock',
+    spotPriceUsd: 172.0,
+  });
+  const depegReceipt = runDeterministicAudit({
+    tokenData: depeggedTokenData,
+    poolsData: depeggedPoolsData,
+    solPriceData: bundle.solPriceData,
+    rwaPerpData: depegLookup,
+    wireEntries: [...bundle.wireEntries, ...depegLookup.wireEntries],
+    orderSizeUsd: 1000,
+    maxSlippageBps: 150,
+    auditId: 'aud_rwa_depeg_veto',
+  });
+  assert.equal(depegReceipt.verdict, 'BLOCK', 'Expected HARD BLOCK on +14.4% tokenized stock RWA depeg');
+  assert.ok(
+    depegReceipt.reasons.some((r) => /RWA \/ Tokenized Stock depeg veto/i.test(r)),
+    `Expected RWA depeg veto reason, got: ${JSON.stringify(depegReceipt.reasons)}`,
+  );
+  assert.equal(depegReceipt.costSummary.totalX402Calls, 3, 'Free Hyperliquid/RWA oracle calls must not inflate x402 call count');
+
+  const depegMemo = generateGroundedMemo(depegReceipt);
+  const depegGrounding = verifyMemoGrounding(depegMemo, depegReceipt);
+  assert.equal(
+    depegGrounding.passed,
+    true,
+    `RWA/Hyperliquid memo must pass 100% Hallucination Polygraph: ${JSON.stringify(depegGrounding.ungroundedClaims)}`,
+  );
+
+  // 5. HTTP GET /api/rwa-perp and MCP Tool #13 inspect_rwa_and_perp_oracle
+  const server = createServer({ offline: true, persistLedger: false });
+  server.appContext.rwaPerp = client;
+
+  const httpBoardRes = await dispatchHttp(server, {
+    method: 'GET',
+    url: '/api/rwa-perp?assetType=stock&limit=5&offline=false',
+  });
+  assert.equal(httpBoardRes.statusCode, 200);
+  assert.equal(httpBoardRes.json.ok, true);
+  assert.ok(httpBoardRes.json.rwaStocks.length >= 1);
+  assert.equal(httpBoardRes.json.rwaStocks[0].symbol, 'NVDA');
+
+  const mcpRwaResp = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 960,
+      method: 'tools/call',
+      params: {
+        name: 'inspect_rwa_and_perp_oracle',
+        arguments: { symbol: 'NVDAx', spotPriceUsd: 150.24, offline: true },
+      },
+    },
+    server.appContext,
+  );
+  assert.equal(mcpRwaResp.result.isError, false);
+  const mcpRwaData = JSON.parse(mcpRwaResp.result.content[0].text);
+  assert.equal(mcpRwaData.ok, true);
+  assert.equal(mcpRwaData.matched, true);
+  assert.equal(mcpRwaData.hyperliquid.market, 'xyz:NVDA');
 });

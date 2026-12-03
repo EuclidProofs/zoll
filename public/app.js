@@ -100,6 +100,12 @@ const els = {
   provenanceCountTag: document.getElementById('provenanceCountTag'),
   riskMatrixHeading: document.getElementById('riskMatrixHeading'),
   riskCardsGrid: document.getElementById('riskCardsGrid'),
+  auditRwaNvdaBtn: document.getElementById('auditRwaNvdaBtn'),
+  openRwaBoardBtn: document.getElementById('openRwaBoardBtn'),
+  rwaPerpBand: document.getElementById('rwaPerpBand'),
+  rwaPerpBadge: document.getElementById('rwaPerpBadge'),
+  rwaPerpMeta: document.getElementById('rwaPerpMeta'),
+  rwaPerpGrid: document.getElementById('rwaPerpGrid'),
 
   slippageLimitTag: document.getElementById('slippageLimitTag'),
   slippageSvg: document.getElementById('slippageSvg'),
@@ -1625,11 +1631,191 @@ async function openAgentMcpDossier() {
   }
 }
 
+function renderRwaPerpBand(receipt) {
+  if (!els.rwaPerpBand || !els.rwaPerpGrid) return;
+  const rp = receipt?.rwaPerpOracle;
+  if (!rp || !rp.matched) {
+    els.rwaPerpBand.classList.add('hidden');
+    return;
+  }
+
+  els.rwaPerpBand.classList.remove('hidden');
+  const m = rp.metrics || {};
+  const hl = rp.hyperliquid || null;
+  const rwa = rp.rwa || null;
+  const cgD = rp.coingeckoDerivatives || null;
+
+  const absDepeg = m.absSpotVsOracleDiffPct ?? 0;
+  const absFund = Math.abs(hl?.fundingAprPct ?? 0);
+  const badgeClass =
+    (rp.isRwaToken && absDepeg >= 10) || absDepeg >= 5 || absFund >= 150
+      ? 'badge-block'
+      : absDepeg >= 2 || absFund >= 50
+        ? 'badge-cap'
+        : 'badge-allow';
+  const badgeText =
+    badgeClass === 'badge-block'
+      ? 'ORACLE ALERT'
+      : badgeClass === 'badge-cap'
+        ? 'FUNDING / BASIS WARN'
+        : rp.isRwaToken
+          ? 'RWA + HIP-3 SYNCED'
+          : 'HL PERP SYNCED';
+
+  if (els.rwaPerpBadge) {
+    els.rwaPerpBadge.className = `badge mono ${badgeClass}`;
+    els.rwaPerpBadge.textContent = badgeText;
+  }
+  if (els.rwaPerpMeta) {
+    const venues = [
+      rwa ? `CoinGecko RWA (${rwa.symbol})` : null,
+      hl ? `Hyperliquid ${hl.isHip3Rwa ? 'HIP-3' : 'Perps'} (${hl.market})` : null,
+      cgD ? 'CoinGecko Derivatives' : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    els.rwaPerpMeta.textContent = venues || 'Cross-venue RWA & Perp Oracle';
+  }
+
+  const depegStr =
+    m.spotVsOracleDiffPct !== null && m.spotVsOracleDiffPct !== undefined
+      ? fmtPct(m.spotVsOracleDiffPct, true)
+      : '—';
+  const depegColor = absDepeg >= 5 ? 'var(--vermilion)' : absDepeg >= 2 ? 'var(--ochre)' : 'var(--forest)';
+  const hlFundColor = absFund >= 150 ? 'var(--vermilion)' : absFund >= 50 ? 'var(--ochre)' : 'var(--ink)';
+
+  els.rwaPerpGrid.innerHTML = `
+    <div class="rwa-cell">
+      <span class="rwa-k">${rwa ? 'CG RWA REF PRICE' : 'ORACLE REF PRICE'}</span>
+      <strong class="rwa-v">${m.referencePriceUsd != null ? escapeHtml(fmtUsd(m.referencePriceUsd)) : '—'}</strong>
+      <span class="rwa-sub" style="color:${depegColor};font-weight:700;">Spot depeg ${escapeHtml(depegStr)}</span>
+    </div>
+    <div class="rwa-cell">
+      <span class="rwa-k">HYPERLIQUID MARKET</span>
+      <strong class="rwa-v">${hl ? escapeHtml(hl.market) : 'Not listed'}</strong>
+      <span class="rwa-sub">${hl ? `Mark ${escapeHtml(fmtUsd(hl.markPx))} · Basis ${escapeHtml(fmtPct(hl.basisPct, true))}` : 'No HL perp'}</span>
+    </div>
+    <div class="rwa-cell">
+      <span class="rwa-k">HL FUNDING (APR / 1H)</span>
+      <strong class="rwa-v" style="color:${hlFundColor};">${hl ? escapeHtml(fmtPct(hl.fundingAprPct, true)) : '—'}</strong>
+      <span class="rwa-sub">${hl ? `${escapeHtml(hl.funding1hPct >= 0 ? '+' : '')}${escapeHtml(String(hl.funding1hPct))}% / 1h` : '—'}</span>
+    </div>
+    <div class="rwa-cell">
+      <span class="rwa-k">HYPERLIQUID OI / VOL</span>
+      <strong class="rwa-v">${hl ? escapeHtml(fmtUsd(hl.openInterestUsd, true)) : '—'}</strong>
+      <span class="rwa-sub">${hl ? `24h Vol ${escapeHtml(fmtUsd(hl.volume24hUsd, true))}` : '—'}</span>
+    </div>
+    <div class="rwa-cell">
+      <span class="rwa-k">CG GLOBAL OI / APR</span>
+      <strong class="rwa-v">${cgD ? escapeHtml(fmtUsd(cgD.openInterestUsd, true)) : '—'}</strong>
+      <span class="rwa-sub">${cgD ? `Funding ${escapeHtml(fmtPct(cgD.fundingAprPct, true))} · 24h OI ${escapeHtml(fmtPct(cgD.oiChange24hPct, true))}` : '—'}</span>
+    </div>
+  `;
+}
+
+async function openRwaPerpBoardDossier() {
+  els.drawerTitle.textContent = 'CoinGecko RWA Stocks × Hyperliquid Perps';
+  els.drawerContent.innerHTML =
+    '<div class="empty-state mono">Fetching live CoinGecko /rwas/markets + Hyperliquid HIP-3 xyz &amp; Main perps…</div>';
+  openProvenanceDrawer();
+
+  try {
+    const data = await apiJson('/api/rwa-perp?assetType=stock&limit=12');
+    const stocks = Array.isArray(data.rwaStocks) ? data.rwaStocks : [];
+    const perps = Array.isArray(data.topHyperliquidPerps) ? data.topHyperliquidPerps : [];
+    const counts = data.counts || {};
+
+    const stockRows = stocks
+      .map((s) => {
+        const hl = s.hyperliquid;
+        const solTicker = `${s.symbol}x`;
+        return `
+          <tr>
+            <td><strong>${escapeHtml(s.symbol)}</strong><div style="font-size:9.5px;color:var(--ink-muted);">${escapeHtml(s.name)}</div></td>
+            <td class="num">${escapeHtml(fmtUsd(s.referencePriceUsd))}</td>
+            <td class="num">${hl ? `${escapeHtml(fmtUsd(hl.oraclePx))}<div style="font-size:9px;color:var(--cobalt);">${escapeHtml(hl.market)}</div>` : '<span style="color:var(--ink-muted);">—</span>'}</td>
+            <td class="num">${hl ? escapeHtml(fmtPct(hl.fundingAprPct, true)) : '—'}</td>
+            <td class="num">${hl ? escapeHtml(fmtUsd(hl.openInterestUsd, true)) : escapeHtml(fmtUsd(s.marketCapUsd, true))}</td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-rwa-audit="${escapeHtml(solTicker)}">AUDIT ${escapeHtml(solTicker)}</button></td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const perpRows = perps
+      .slice(0, 10)
+      .map(
+        (p) => `
+          <tr>
+            <td><strong>${escapeHtml(p.market)}</strong></td>
+            <td class="num">${escapeHtml(fmtUsd(p.oraclePx))}</td>
+            <td class="num">${escapeHtml(fmtPct(p.basisPct, true))}</td>
+            <td class="num">${escapeHtml(fmtPct(p.fundingAprPct, true))}</td>
+            <td class="num">${escapeHtml(fmtUsd(p.openInterestUsd, true))}</td>
+            <td class="num">${escapeHtml(fmtUsd(p.volume24hUsd, true))}</td>
+          </tr>
+        `,
+      )
+      .join('');
+
+    els.drawerContent.innerHTML = `
+      <div style="margin-bottom:10px;padding:8px 10px;border:1.5px solid var(--cobalt);background:var(--cobalt-soft);" class="mono">
+        <div style="font-size:9.5px;font-weight:700;letter-spacing:0.08em;color:var(--cobalt);margin-bottom:3px;">
+          LIVE CROSS-VENUE FEED COVERAGE (0 x402 COST)
+        </div>
+        <div style="font-size:10.5px;">
+          CoinGecko RWAs: <strong>${escapeHtml(String(counts.coingeckoRwas ?? stocks.length))}</strong> ·
+          CG Deriv Underlyings: <strong>${escapeHtml(String(counts.coingeckoDerivatives ?? '—'))}</strong> ·
+          Hyperliquid Main: <strong>${escapeHtml(String(counts.hyperliquidMainPerps ?? perps.length))}</strong> ·
+          Hyperliquid HIP-3 xyz: <strong>${escapeHtml(String(counts.hyperliquidHip3XyzPerps ?? '—'))}</strong>
+        </div>
+      </div>
+
+      <div class="proof-k mono" style="margin-bottom:5px;">TOKENIZED STOCKS (COINGECKO RWA × HYPERLIQUID HIP-3 xyz)</div>
+      <div style="overflow-x:auto;margin-bottom:14px;">
+        <table class="tape-table mono" style="font-size:10.5px;">
+          <thead>
+            <tr>
+              <th>EQUITY</th><th class="num">CG RWA</th><th class="num">HL HIP-3</th><th class="num">HL APR</th><th class="num">OI / MCAP</th><th class="num">SOLANA</th>
+            </tr>
+          </thead>
+          <tbody>${stockRows || '<tr><td colspan="6" class="table-empty">No RWA rows available</td></tr>'}</tbody>
+        </table>
+      </div>
+
+      <div class="proof-k mono" style="margin-bottom:5px;">TOP HYPERLIQUID PERPS (LIVE FUNDING &amp; OPEN INTEREST)</div>
+      <div style="overflow-x:auto;">
+        <table class="tape-table mono" style="font-size:10.5px;">
+          <thead>
+            <tr>
+              <th>PERP</th><th class="num">ORACLE</th><th class="num">BASIS</th><th class="num">FUND APR</th><th class="num">HL OI</th><th class="num">24H VOL</th>
+            </tr>
+          </thead>
+          <tbody>${perpRows || '<tr><td colspan="6" class="table-empty">No Hyperliquid rows available</td></tr>'}</tbody>
+        </table>
+      </div>
+    `;
+
+    els.drawerContent.querySelectorAll('[data-rwa-audit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sym = btn.getAttribute('data-rwa-audit');
+        if (!sym) return;
+        closeProvenanceDrawer();
+        els.queryInput.value = sym;
+        dispatchAudit({ mintOrQuery: sym });
+      });
+    });
+  } catch (err) {
+    els.drawerContent.innerHTML = `<div class="inline-alert-error mono">Failed to load RWA &amp; Hyperliquid board: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
 function hydrateAuditView(audit) {
   state.currentAudit = audit;
   state.currentMemo = audit.memo || '';
 
   renderVerdictHero(audit);
+  renderRwaPerpBand(audit.receipt);
   renderRiskMatrix(audit.receipt);
   renderSlippageCurve(
     audit.receipt,
@@ -2018,6 +2204,17 @@ function bindEvents() {
   els.openAgentMcpBtn.addEventListener('click', () => {
     openAgentMcpDossier();
   });
+  if (els.auditRwaNvdaBtn) {
+    els.auditRwaNvdaBtn.addEventListener('click', () => {
+      els.queryInput.value = 'NVDAx';
+      dispatchAudit({ mintOrQuery: 'NVDAx' });
+    });
+  }
+  if (els.openRwaBoardBtn) {
+    els.openRwaBoardBtn.addEventListener('click', () => {
+      openRwaPerpBoardDossier();
+    });
+  }
 
   // Wire inspector clear button
   els.clearWireBtn.addEventListener('click', () => {
