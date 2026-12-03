@@ -890,21 +890,24 @@ function buildLlmsTxt(origin, status, heliusStatus, keyId) {
     `- Ed25519 Attestation Key ID: ${keyId || 'ephemeral'}`,
     `- Hard BudgetGuard Caps: $${status.budget.maxPerAuditUsdc}/audit, $${status.budget.maxSessionUsdc}/session`,
     '',
-    '## MCP Tools (12 Tools via POST /mcp or stdio)',
-    '1. audit_solana_token({ mintOrQuery, orderSizeUsd, maxSlippageBps }) -> machine-actionable agentDirective (ALLOW | CAP_SIZE | BLOCK), slot-bound Ed25519-signed 10-check AuditReceipt (CoinGecko + Helius + Alpenglow + Round-Trip Honeypot), SHA-256 provenance, grounded memo, and Jupiter quote.',
+    '## MCP Tools (15 Tools via POST /mcp or stdio)',
+    '1. audit_solana_token({ mintOrQuery, orderSizeUsd, maxSlippageBps }) -> machine-actionable agentDirective (ALLOW | CAP_SIZE | BLOCK), slot-bound Ed25519-signed 11-check AuditReceipt (CoinGecko + Helius + Alpenglow + Round-Trip Honeypot + RWA/Hyperliquid Oracle), SHA-256 provenance, grounded memo, and Jupiter quote.',
     '2. scan_trending_solana_pools({ limit, maxRiskScore }) -> trending Solana pools with pre-audit previewRiskScore.',
-    '3. search_solana_pools({ query, limit }) -> search Solana DEX pools by ticker, name, or mint.',
+    '3. search_solana_pools({ query, limit }) -> search Solana DEX pools by ticker, name, or mint (including tokenized stocks like NVDAx, TSLAx).',
     '4. inspect_spl_contract({ mintAddress }) -> free ($0 x402) live Helius Mainnet RPC SPL/Token-2022 authority, permanent delegate, transfer fee, and Top-10 holder forensics.',
     '5. simulate_slippage_ladder({ reserveUsd | auditId, orderSizeUsd, maxSlippageBps, sizesUsd }) -> AMM slippage ladder, Max Safe Clip, and TWAP split-order chunking.',
     '6. compare_solana_candidates({ candidates, orderSizeUsd, maxSlippageBps }) -> audit and rank 2-5 Solana tokens side-by-side within BudgetGuard.',
     '7. sweep_trending_alpha({ maxAudits, orderSizeUsd, maxSlippageBps }) -> autonomous Top-N trending sweep bucketed into SAFE_TO_TRADE, CAPPED, and REJECTED_TRAPS.',
     '8. get_alpenglow_telemetry({}) -> live Solana Mainnet Alpenglow (SIMD-0326 Votor) finality lag, slot time, non-vote TPS, and finalized blockhash.',
-    '9. build_verified_swap_envelope({ auditId }) -> constructs a ready-to-bundle Solana Ed25519SigVerify precompile instruction + Memo anchor + guarded Jupiter swap with live Alpenglow slot-TTL freshness check.',
-    '10. verify_memo_grounding({ memoText, receiptJson | auditId }) -> deterministic Hallucination Polygraph check.',
-    '11. verify_signed_receipt({ receiptJson | auditId }) -> Ed25519 signature + canonical SHA-256 + provenance digest check.',
-    '12. get_x402_spend_ledger({}) -> live x402 USDC spend, traps blocked, loss prevented, and ROI multiple.',
+    '9. build_verified_swap_envelope({ auditId, simulateOnMainnet, tamperPrecompileSig }) -> constructs a ready-to-bundle Solana v0 Ed25519SigVerify precompile + Memo anchor + guarded Jupiter swap with live slot-TTL freshness & optional zero-SOL Solana mainnet simulateTransaction validator proof.',
+    '10. inspect_rwa_and_perp_oracle({ symbol?, spotPriceUsd?, assetType?, limit? }) -> free ($0 x402) CoinGecko RWA/Derivatives + Hyperliquid (Main + HIP-3 xyz/flx/vntl/hyna/km) oracle, funding APR, basis & OI lookup or cross-venue board.',
+    '11. analyze_perp_and_rwa_microstructure({ symbol, spotPriceUsd?, orderSizeUsd?, fundingLookbackHours? }) -> free ($0 x402) deep Hyperliquid 20-level L2 CLOB depth & $10k-$1M slippage ladder, 7d funding regime, 3-venue predicted funding (HL vs Binance vs Bybit), 24h realized vol/VWAP, CoinGecko multi-venue RWA tickers, and fee/slippage-adjusted DEX/CEX/Hyperliquid arbitrage calculator.',
+    '12. scan_perp_funding_and_rwa_alpha({ limit?, minOiUsd? }) -> free ($0 x402) autonomous cross-venue scanner across ~460+ Hyperliquid perps (Main + HIP-3 equities/pre-IPO/macro) + CoinGecko RWAs/Derivatives for ranked arbitrage edges, 3-venue funding carry spreads, extreme squeezes, basis dislocations, and OI surges.',
+    '13. verify_memo_grounding({ memoText, receiptJson | auditId }) -> deterministic Hallucination Polygraph check.',
+    '14. verify_signed_receipt({ receiptJson | auditId }) -> Ed25519 signature + canonical SHA-256 + provenance digest check.',
+    '15. get_x402_spend_ledger({}) -> live x402 USDC spend, traps blocked, loss prevented, and ROI multiple.',
     '',
-    '## MCP Resources (7 Resources via resources/read)',
+    '## MCP Resources (9 Resources via resources/read)',
     '- zoll://ledger/summary',
     '- zoll://trending/solana',
     '- zoll://audit/latest',
@@ -912,6 +915,8 @@ function buildLlmsTxt(origin, status, heliusStatus, keyId) {
     '- zoll://policy/thresholds',
     '- zoll://attestation/pubkey',
     '- zoll://system/health',
+    '- zoll://rwa-perp/board',
+    '- zoll://hyperliquid/funding-scanner',
     '',
     '## MCP Prompts (3 Playbooks via prompts/get)',
     '- pre_trade_due_diligence',
@@ -1005,6 +1010,8 @@ export function createRequestHandler(ctx) {
             audit: `${origin}/api/audit`,
             trending: `${origin}/api/trending`,
             rwaPerp: `${origin}/api/rwa-perp`,
+            rwaPerpDeep: `${origin}/api/rwa-perp/deep`,
+            rwaPerpScanner: `${origin}/api/rwa-perp/scanner`,
             verifyReceipt: `${origin}/api/verify-receipt`,
             verifyMemo: `${origin}/api/verify-memo`,
             executionEnvelope: `${origin}/api/execution-envelope/latest`,
@@ -1264,7 +1271,58 @@ export function createRequestHandler(ctx) {
         return;
       }
 
-      // 1e. GET /api/rwa-perp (CoinGecko RWA/Derivatives + Hyperliquid Main & HIP-3 xyz Perp Oracle)
+      // 1e. GET /api/rwa-perp/deep (Hyperliquid L2 orderbook + 7d funding history + realized vol + CG RWA venues + DEX/CEX/HL arbitrage)
+      if (method === 'GET' && pathname === '/api/rwa-perp/deep') {
+        if (!ctx.rwaPerp) {
+          sendJson(req, res, 503, { ok: false, error: 'RWA/Perp oracle client unavailable' });
+          return;
+        }
+        const symbol = (parsedUrl.searchParams.get('symbol') || '').trim();
+        if (!symbol) {
+          sendJson(req, res, 400, {
+            ok: false,
+            code: 'INVALID_REQUEST',
+            error: 'Query parameter "symbol" is required (e.g. ?symbol=NVDAx or ?symbol=SOL or ?symbol=vntl:OPENAI)',
+          });
+          return;
+        }
+        const spotPriceUsd = safeNum(parsedUrl.searchParams.get('spotPriceUsd'), 0);
+        const fundingLookbackHours = safeNum(parsedUrl.searchParams.get('fundingLookbackHours'), 168);
+        const orderSizeUsd = safeNum(parsedUrl.searchParams.get('orderSizeUsd'), 0);
+        const orderSizesUsd =
+          orderSizeUsd >= 100
+            ? [orderSizeUsd, 50_000, 250_000, 1_000_000]
+            : undefined;
+        const offline =
+          parsedUrl.searchParams.get('offline') === 'true' || Boolean(ctx.client.config.offline);
+
+        const deep = await ctx.rwaPerp.getDeepAssetIntelligence({
+          symbol,
+          spotPriceUsd,
+          fundingLookbackHours,
+          orderSizesUsd,
+          offline,
+        });
+        sendJson(req, res, 200, deep);
+        return;
+      }
+
+      // 1f. GET /api/rwa-perp/scanner (Cross-venue DEX/CEX/HL arbitrage, 3-venue funding arb, squeezes, basis, pre-IPO & OI momentum)
+      if (method === 'GET' && pathname === '/api/rwa-perp/scanner') {
+        if (!ctx.rwaPerp) {
+          sendJson(req, res, 503, { ok: false, error: 'RWA/Perp oracle client unavailable' });
+          return;
+        }
+        const limit = safeNum(parsedUrl.searchParams.get('limit'), 12);
+        const minOiUsd = safeNum(parsedUrl.searchParams.get('minOiUsd'), 250_000);
+        const offline =
+          parsedUrl.searchParams.get('offline') === 'true' || Boolean(ctx.client.config.offline);
+        const scan = await ctx.rwaPerp.scanFundingAndBasisSignals({ limit, minOiUsd, offline });
+        sendJson(req, res, 200, scan);
+        return;
+      }
+
+      // 1g. GET /api/rwa-perp (CoinGecko RWA/Derivatives + Hyperliquid Main & HIP-3 Perp Oracle)
       if (method === 'GET' && pathname === '/api/rwa-perp') {
         if (!ctx.rwaPerp) {
           sendJson(req, res, 503, { ok: false, error: 'RWA/Perp oracle client unavailable' });

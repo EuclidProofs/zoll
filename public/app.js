@@ -1714,16 +1714,57 @@ function renderRwaPerpBand(receipt) {
 }
 
 async function openRwaPerpBoardDossier() {
-  els.drawerTitle.textContent = 'CoinGecko RWA Stocks × Hyperliquid Perps';
+  els.drawerTitle.textContent = 'RWA × Hyperliquid Arbitrage, L2 & Perp Intelligence';
   els.drawerContent.innerHTML =
-    '<div class="empty-state mono">Fetching live CoinGecko /rwas/markets + Hyperliquid HIP-3 xyz &amp; Main perps…</div>';
+    '<div class="empty-state mono">Scanning ~460+ Hyperliquid Perps (Main + HIP-3 xyz/flx/vntl/hyna/km), 3-venue funding (HL/Binance/Bybit) &amp; CoinGecko RWAs…</div>';
   openProvenanceDrawer();
 
   try {
-    const data = await apiJson('/api/rwa-perp?assetType=stock&limit=12');
-    const stocks = Array.isArray(data.rwaStocks) ? data.rwaStocks : [];
-    const perps = Array.isArray(data.topHyperliquidPerps) ? data.topHyperliquidPerps : [];
-    const counts = data.counts || {};
+    const [board, scan] = await Promise.all([
+      apiJson('/api/rwa-perp?assetType=stock&limit=12'),
+      apiJson('/api/rwa-perp/scanner?limit=10'),
+    ]);
+    const stocks = Array.isArray(board.rwaStocks) ? board.rwaStocks : [];
+    const preIpo = Array.isArray(board.hip3PreIpoAndMacro) ? board.hip3PreIpoAndMacro : [];
+    const arbs = Array.isArray(scan.crossVenueArbOpportunities) ? scan.crossVenueArbOpportunities : [];
+    const fundArbs = Array.isArray(scan.topFundingArbSpreads) ? scan.topFundingArbSpreads : [];
+    const squeezes = Array.isArray(scan.extremeFundingSqueezes) ? scan.extremeFundingSqueezes : [];
+    const counts = scan.counts || board.counts || {};
+
+    const arbRows = arbs
+      .map((a) => {
+        const edgeVal =
+          a.netEdgeBps != null
+            ? `${a.netEdgeBps >= 0 ? '+' : ''}${a.netEdgeBps} bps net`
+            : `${a.projected7dCarryBps >= 0 ? '+' : ''}${a.projected7dCarryBps} bps (7d)`;
+        const edgeColor = a.actionable ? 'var(--forest)' : 'var(--ink-muted)';
+        return `
+          <tr>
+            <td><strong>${escapeHtml(a.symbol)}</strong><div style="font-size:9px;color:var(--cobalt);">${escapeHtml(a.type)}</div></td>
+            <td><div style="font-size:9.5px;">BUY ${escapeHtml(a.buyVenue)}</div><div style="font-size:9.5px;color:var(--ink-muted);">SELL ${escapeHtml(a.sellVenue)}</div></td>
+            <td class="num" style="color:${edgeColor};font-weight:700;">${escapeHtml(edgeVal)}</td>
+            <td class="num">${a.breakevenHours != null ? `${escapeHtml(String(a.breakevenHours))}h BE` : `${escapeHtml(String(a.grossSpreadBps ?? '—'))} bps gr`}</td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(a.symbol)}">DEEP L2</button></td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const fundArbRows = fundArbs
+      .slice(0, 8)
+      .map(
+        (f) => `
+          <tr>
+            <td><strong>${escapeHtml(f.coin)}</strong></td>
+            <td class="num">${f.hlAprPct != null ? escapeHtml(fmtPct(f.hlAprPct, true)) : '—'}</td>
+            <td class="num">${f.binanceAprPct != null ? escapeHtml(fmtPct(f.binanceAprPct, true)) : '—'}</td>
+            <td class="num">${f.bybitAprPct != null ? escapeHtml(fmtPct(f.bybitAprPct, true)) : '—'}</td>
+            <td class="num" style="color:var(--forest);font-weight:700;">${escapeHtml(fmtPct(f.maxVenueSpreadAprPct, true))}</td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(f.coin)}">DEEP L2</button></td>
+          </tr>
+        `,
+      )
+      .join('');
 
     const stockRows = stocks
       .map((s) => {
@@ -1733,26 +1774,44 @@ async function openRwaPerpBoardDossier() {
           <tr>
             <td><strong>${escapeHtml(s.symbol)}</strong><div style="font-size:9.5px;color:var(--ink-muted);">${escapeHtml(s.name)}</div></td>
             <td class="num">${escapeHtml(fmtUsd(s.referencePriceUsd))}</td>
-            <td class="num">${hl ? `${escapeHtml(fmtUsd(hl.oraclePx))}<div style="font-size:9px;color:var(--cobalt);">${escapeHtml(hl.market)}</div>` : '<span style="color:var(--ink-muted);">—</span>'}</td>
+            <td class="num">${hl ? `${escapeHtml(fmtUsd(hl.oraclePx))}<div style="font-size:9px;color:var(--cobalt);">${escapeHtml(hl.market)}</div>` : '—'}</td>
             <td class="num">${hl ? escapeHtml(fmtPct(hl.fundingAprPct, true)) : '—'}</td>
-            <td class="num">${hl ? escapeHtml(fmtUsd(hl.openInterestUsd, true)) : escapeHtml(fmtUsd(s.marketCapUsd, true))}</td>
-            <td class="num"><button type="button" class="btn btn-mini mono" data-rwa-audit="${escapeHtml(solTicker)}">AUDIT ${escapeHtml(solTicker)}</button></td>
+            <td class="num">
+              <button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(hl ? hl.market : solTicker)}">DEEP L2</button>
+              <button type="button" class="btn btn-mini mono" data-rwa-audit="${escapeHtml(solTicker)}">AUDIT</button>
+            </td>
           </tr>
         `;
       })
       .join('');
 
-    const perpRows = perps
+    const preIpoRows = preIpo
       .slice(0, 10)
       .map(
-        (p) => `
+        (m) => `
           <tr>
-            <td><strong>${escapeHtml(p.market)}</strong></td>
-            <td class="num">${escapeHtml(fmtUsd(p.oraclePx))}</td>
-            <td class="num">${escapeHtml(fmtPct(p.basisPct, true))}</td>
-            <td class="num">${escapeHtml(fmtPct(p.fundingAprPct, true))}</td>
-            <td class="num">${escapeHtml(fmtUsd(p.openInterestUsd, true))}</td>
-            <td class="num">${escapeHtml(fmtUsd(p.volume24hUsd, true))}</td>
+            <td><strong>${escapeHtml(m.market)}</strong><div style="font-size:9px;color:var(--cobalt);">HIP-3 ${escapeHtml(m.dex.toUpperCase())}</div></td>
+            <td class="num">${escapeHtml(fmtUsd(m.oraclePx))}</td>
+            <td class="num">${escapeHtml(fmtPct(m.basisPct, true))}</td>
+            <td class="num">${escapeHtml(fmtPct(m.fundingAprPct, true))}</td>
+            <td class="num">${escapeHtml(fmtUsd(m.openInterestUsd, true))}</td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(m.market)}">DEEP L2</button></td>
+          </tr>
+        `,
+      )
+      .join('');
+
+    const squeezeRows = squeezes
+      .slice(0, 6)
+      .map(
+        (q) => `
+          <tr>
+            <td><strong>${escapeHtml(q.market)}</strong></td>
+            <td class="num">${escapeHtml(fmtUsd(q.oraclePx))}</td>
+            <td class="num" style="color:${Math.abs(q.fundingAprPct) >= 50 ? 'var(--vermilion)' : 'var(--ink)'};font-weight:700;">${escapeHtml(fmtPct(q.fundingAprPct, true))}</td>
+            <td class="num">${escapeHtml(fmtPct(q.basisPct, true))}</td>
+            <td class="num">${escapeHtml(fmtUsd(q.openInterestUsd, true))}</td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(q.market)}">DEEP L2</button></td>
           </tr>
         `,
       )
@@ -1761,40 +1820,137 @@ async function openRwaPerpBoardDossier() {
     els.drawerContent.innerHTML = `
       <div style="margin-bottom:10px;padding:8px 10px;border:1.5px solid var(--cobalt);background:var(--cobalt-soft);" class="mono">
         <div style="font-size:9.5px;font-weight:700;letter-spacing:0.08em;color:var(--cobalt);margin-bottom:3px;">
-          LIVE CROSS-VENUE FEED COVERAGE (0 x402 COST)
+          CROSS-VENUE AGENT INTELLIGENCE (0 x402 COST · 15 MCP TOOLS)
         </div>
         <div style="font-size:10.5px;">
-          CoinGecko RWAs: <strong>${escapeHtml(String(counts.coingeckoRwas ?? stocks.length))}</strong> ·
-          CG Deriv Underlyings: <strong>${escapeHtml(String(counts.coingeckoDerivatives ?? '—'))}</strong> ·
-          Hyperliquid Main: <strong>${escapeHtml(String(counts.hyperliquidMainPerps ?? perps.length))}</strong> ·
-          Hyperliquid HIP-3 xyz: <strong>${escapeHtml(String(counts.hyperliquidHip3XyzPerps ?? '—'))}</strong>
+          CG RWAs: <strong>${escapeHtml(String(counts.coingeckoRwas ?? stocks.length))}</strong> ·
+          HL Main: <strong>${escapeHtml(String(counts.hyperliquidMainPerps ?? '—'))}</strong> ·
+          HL HIP-3 (xyz/flx/vntl/hyna/km): <strong>${escapeHtml(String(counts.hyperliquidHip3Perps ?? counts.hyperliquidHip3TotalPerps ?? '—'))}</strong> ·
+          3-Venue Funding: <strong>${escapeHtml(String(counts.predictedFundingAssets ?? '—'))}</strong>
         </div>
       </div>
 
-      <div class="proof-k mono" style="margin-bottom:5px;">TOKENIZED STOCKS (COINGECKO RWA × HYPERLIQUID HIP-3 xyz)</div>
-      <div style="overflow-x:auto;margin-bottom:14px;">
-        <table class="tape-table mono" style="font-size:10.5px;">
-          <thead>
-            <tr>
-              <th>EQUITY</th><th class="num">CG RWA</th><th class="num">HL HIP-3</th><th class="num">HL APR</th><th class="num">OI / MCAP</th><th class="num">SOLANA</th>
-            </tr>
-          </thead>
-          <tbody>${stockRows || '<tr><td colspan="6" class="table-empty">No RWA rows available</td></tr>'}</tbody>
-        </table>
+      <div data-deep-panel class="hidden" style="margin-bottom:12px;"></div>
+
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        <button type="button" class="btn btn-mini btn-cobalt mono" data-rwa-tab="arb">ARB &amp; FUNDING RADAR</button>
+        <button type="button" class="btn btn-mini mono" data-rwa-tab="stocks">RWA STOCKS × HIP-3</button>
+        <button type="button" class="btn btn-mini mono" data-rwa-tab="preipo">PRE-IPO &amp; MACRO (VNTL/KM)</button>
       </div>
 
-      <div class="proof-k mono" style="margin-bottom:5px;">TOP HYPERLIQUID PERPS (LIVE FUNDING &amp; OPEN INTEREST)</div>
-      <div style="overflow-x:auto;">
-        <table class="tape-table mono" style="font-size:10.5px;">
-          <thead>
-            <tr>
-              <th>PERP</th><th class="num">ORACLE</th><th class="num">BASIS</th><th class="num">FUND APR</th><th class="num">HL OI</th><th class="num">24H VOL</th>
-            </tr>
-          </thead>
-          <tbody>${perpRows || '<tr><td colspan="6" class="table-empty">No Hyperliquid rows available</td></tr>'}</tbody>
-        </table>
+      <div data-tab-pane="arb">
+        <div class="proof-k mono" style="margin-bottom:5px;">CROSS-VENUE ARBITRAGE RADAR (FEE &amp; FRICTION ADJUSTED)</div>
+        <div style="overflow-x:auto;margin-bottom:12px;">
+          <table class="tape-table mono" style="font-size:10px;">
+            <thead><tr><th>ASSET / TYPE</th><th>LEGS</th><th class="num">NET EDGE</th><th class="num">GROSS / BE</th><th class="num">L2</th></tr></thead>
+            <tbody>${arbRows || '<tr><td colspan="5" class="table-empty">No cross-venue spreads found</td></tr>'}</tbody>
+          </table>
+        </div>
+
+        <div class="proof-k mono" style="margin-bottom:5px;">3-VENUE PREDICTED FUNDING ARB (HYPERLIQUID × BINANCE × BYBIT)</div>
+        <div style="overflow-x:auto;margin-bottom:12px;">
+          <table class="tape-table mono" style="font-size:10px;">
+            <thead><tr><th>COIN</th><th class="num">HL APR</th><th class="num">BINANCE</th><th class="num">BYBIT</th><th class="num">SPREAD</th><th class="num">L2</th></tr></thead>
+            <tbody>${fundArbRows || '<tr><td colspan="6" class="table-empty">No funding spreads available</td></tr>'}</tbody>
+          </table>
+        </div>
+
+        <div class="proof-k mono" style="margin-bottom:5px;">EXTREME FUNDING SQUEEZES (ALL ~460+ HL MARKETS)</div>
+        <div style="overflow-x:auto;">
+          <table class="tape-table mono" style="font-size:10px;">
+            <thead><tr><th>MARKET</th><th class="num">ORACLE</th><th class="num">FUND APR</th><th class="num">BASIS</th><th class="num">HL OI</th><th class="num">L2</th></tr></thead>
+            <tbody>${squeezeRows || '<tr><td colspan="6" class="table-empty">No squeeze alerts</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div data-tab-pane="stocks" class="hidden">
+        <div class="proof-k mono" style="margin-bottom:5px;">TOKENIZED STOCKS (COINGECKO RWA × HYPERLIQUID HIP-3)</div>
+        <div style="overflow-x:auto;">
+          <table class="tape-table mono" style="font-size:10px;">
+            <thead><tr><th>EQUITY</th><th class="num">CG RWA</th><th class="num">HL HIP-3</th><th class="num">HL APR</th><th class="num">ACTIONS</th></tr></thead>
+            <tbody>${stockRows || '<tr><td colspan="5" class="table-empty">No RWA rows available</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div data-tab-pane="preipo" class="hidden">
+        <div class="proof-k mono" style="margin-bottom:5px;">HIP-3 PRE-IPO (VENTUALS: OPENAI, ANTHROPIC, SPACEX) &amp; MACRO (KINETIQ: US500, USBOND)</div>
+        <div style="overflow-x:auto;">
+          <table class="tape-table mono" style="font-size:10px;">
+            <thead><tr><th>MARKET</th><th class="num">ORACLE</th><th class="num">BASIS</th><th class="num">FUND APR</th><th class="num">HL OI</th><th class="num">L2</th></tr></thead>
+            <tbody>${preIpoRows || '<tr><td colspan="6" class="table-empty">No HIP-3 pre-IPO/macro markets</td></tr>'}</tbody>
+          </table>
+        </div>
       </div>
     `;
+
+    const deepPanel = els.drawerContent.querySelector('[data-deep-panel]');
+
+    async function loadDeepPanel(sym) {
+      if (!deepPanel) return;
+      deepPanel.classList.remove('hidden');
+      deepPanel.innerHTML = `<div class="mono" style="padding:8px 10px;border:1.5px solid var(--ink);background:var(--paper-alt);font-size:10.5px;">Fetching live Hyperliquid L2 book, 7d funding history, 24h vol &amp; DEX/CEX/HL arbitrage for <strong>${escapeHtml(sym)}</strong>…</div>`;
+      try {
+        const d = await apiJson(`/api/rwa-perp/deep?symbol=${encodeURIComponent(sym)}`);
+        const ob = d.orderbook || {};
+        const fh = d.fundingHistory || {};
+        const vol = d.volatility24h || {};
+        const arb = d.arbitrage || {};
+        const bestArb = arb.bestSpatialOpportunity;
+        const cc = arb.cashAndCarry;
+        const fa = arb.fundingArb;
+
+        const slipRows = (ob.slippageLadder || [])
+          .map(
+            (r) =>
+              `<tr><td>${escapeHtml(fmtUsd(r.orderSizeUsd, true))}</td><td class="num">${escapeHtml(String(r.buyImpactBps))} bps${r.buyFullyFilled ? '' : ' (part)'}</td><td class="num">${escapeHtml(String(r.sellImpactBps))} bps${r.sellFullyFilled ? '' : ' (part)'}</td></tr>`,
+          )
+          .join('');
+
+        deepPanel.innerHTML = `
+          <div style="padding:10px;border:1.5px solid var(--ink);background:var(--paper);" class="mono">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong style="font-size:11px;color:var(--cobalt);">DEEP MICROSTRUCTURE &amp; ARB · ${escapeHtml(d.hyperliquid?.market || d.underlyingSymbol || sym)}</strong>
+              <button type="button" class="btn btn-mini mono" data-close-deep>CLOSE</button>
+            </div>
+            <div style="font-size:10px;margin-bottom:6px;line-height:1.5;">
+              ${ob.available ? `L2 Spread: <strong>${escapeHtml(String(ob.spreadBps))} bps</strong> · Imbalance ±50bps: <strong>${escapeHtml(ob.imbalanceSignal)} (${escapeHtml(String(ob.imbalance50bps))})</strong> · Depth ±50bps: <strong>${escapeHtml(fmtUsd(ob.depthUsd?.bid50bps, true))}</strong> bid / <strong>${escapeHtml(fmtUsd(ob.depthUsd?.ask50bps, true))}</strong> ask<br/>` : ''}
+              ${fh.available ? `Funding Regime (${escapeHtml(String(fh.samples))}h): <strong>${escapeHtml(fh.regime)}</strong> · 24h Avg <strong>${escapeHtml(fmtPct(fh.avg24hAprPct, true))}</strong> · Period Avg <strong>${escapeHtml(fmtPct(fh.avgPeriodAprPct, true))}</strong> · Carry <strong>${escapeHtml(fmtPct(fh.cumulativePeriodCarryPct, true))}</strong><br/>` : ''}
+              ${vol.available ? `24h Realized Vol: <strong>${escapeHtml(fmtPct(vol.realizedVolAprPct))}</strong> · Range <strong>${escapeHtml(fmtPct(vol.rangePct))}</strong> · VWAP <strong>${escapeHtml(fmtUsd(vol.vwapPx))}</strong>` : ''}
+            </div>
+            ${bestArb ? `<div style="padding:6px 8px;margin-bottom:6px;border:1px solid ${bestArb.actionable ? 'var(--forest)' : 'var(--rule-strong)'};background:${bestArb.actionable ? 'var(--forest-soft)' : 'var(--paper-alt)'};font-size:10px;">
+              <strong>SPATIAL ARB (${escapeHtml(bestArb.verdict)}):</strong> Buy ${escapeHtml(bestArb.buyVenue)} (${escapeHtml(fmtUsd(bestArb.buyPriceUsd))}) → Sell ${escapeHtml(bestArb.sellVenue)} (${escapeHtml(fmtUsd(bestArb.sellPriceUsd))}) · Gross <strong>+${escapeHtml(String(bestArb.grossSpreadBps))} bps</strong> · Friction ${escapeHtml(String(bestArb.totalFrictionBps))} bps · Net <strong>${bestArb.netEdgeBps >= 0 ? '+' : ''}${escapeHtml(String(bestArb.netEdgeBps))} bps</strong> (${escapeHtml(fmtUsd(bestArb.estimatedNetProfitUsd))} on ${escapeHtml(fmtUsd(bestArb.orderSizeUsd, true))})
+            </div>` : ''}
+            ${cc ? `<div style="font-size:10px;margin-bottom:5px;"><strong>CASH-AND-CARRY (${escapeHtml(cc.strategy)}):</strong> Entry basis ${escapeHtml(String(cc.entryBasisBps))} bps · Funding ${escapeHtml(fmtPct(cc.fundingAprPct, true))} APR · Breakeven ${cc.breakevenHoldDays != null ? `${escapeHtml(String(cc.breakevenHoldDays))}d` : '—'} · Est. 30d Net <strong>${escapeHtml(fmtUsd(cc.projected30dNetUsd))}</strong></div>` : ''}
+            ${fa ? `<div style="font-size:10px;margin-bottom:6px;"><strong>3-VENUE FUNDING ARB:</strong> Long ${escapeHtml(fa.longVenue)} (${escapeHtml(fmtPct(fa.longAprPct, true))}) / Short ${escapeHtml(fa.shortVenue)} (${escapeHtml(fmtPct(fa.shortAprPct, true))}) · Spread <strong>${escapeHtml(fmtPct(fa.spreadAprPct, true))}</strong> · Breakeven ${escapeHtml(String(fa.breakevenHours ?? '—'))}h · 7d Net <strong>${escapeHtml(fmtUsd(fa.projected7dNetUsd))}</strong></div>` : ''}
+            ${slipRows ? `<table class="tape-table mono" style="font-size:9.5px;"><thead><tr><th>HL L2 CLIP</th><th class="num">BUY IMPACT</th><th class="num">SELL IMPACT</th></tr></thead><tbody>${slipRows}</tbody></table>` : ''}
+          </div>
+        `;
+        deepPanel.querySelector('[data-close-deep]')?.addEventListener('click', () => {
+          deepPanel.classList.add('hidden');
+        });
+      } catch (err) {
+        deepPanel.innerHTML = `<div class="inline-alert-error mono">Deep lookup failed: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    const tabBtns = els.drawerContent.querySelectorAll('[data-rwa-tab]');
+    const tabPanes = els.drawerContent.querySelectorAll('[data-tab-pane]');
+    tabBtns.forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = btn.getAttribute('data-rwa-tab');
+        tabBtns.forEach((b) => b.classList.toggle('btn-cobalt', b === btn));
+        tabPanes.forEach((p) => p.classList.toggle('hidden', p.getAttribute('data-tab-pane') !== target));
+      });
+    });
+
+    els.drawerContent.querySelectorAll('[data-deep-sym]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sym = btn.getAttribute('data-deep-sym');
+        if (sym) loadDeepPanel(sym);
+      });
+    });
 
     els.drawerContent.querySelectorAll('[data-rwa-audit]').forEach((btn) => {
       btn.addEventListener('click', () => {

@@ -12,8 +12,8 @@
 ![Node 24 Zero-Dep](https://img.shields.io/badge/Node.js-24%2B%20Zero--Dep-111111?style=flat)
 ![Solana Alpenglow](https://img.shields.io/badge/Solana-Alpenglow%20Votor%20(SIMD--0326)-006b3c?style=flat)
 ![CoinGecko x402 v2](https://img.shields.io/badge/CoinGecko-x402%20v2%20%2B%20RWA%20%2B%20Perps-e03100?style=flat)
-![Hyperliquid API](https://img.shields.io/badge/Hyperliquid-Main%20%2B%20HIP--3%20xyz-006b3c?style=flat)
-![MCP Server](https://img.shields.io/badge/MCP-13%20Tools%20%C2%B7%207%20Resources%20%C2%B7%203%20Prompts-0044cc?style=flat)
+![Hyperliquid API](https://img.shields.io/badge/Hyperliquid-Main%20%2B%205%20HIP--3%20DEXs-006b3c?style=flat)
+![MCP Server](https://img.shields.io/badge/MCP-15%20Tools%20%C2%B7%209%20Resources%20%C2%B7%203%20Prompts-0044cc?style=flat)
 ![License: MIT](https://img.shields.io/badge/License-MIT-6e6a60?style=flat)
 
 </div>
@@ -114,10 +114,10 @@ Zoll exposes **4 automatic discovery channels** so any autonomous agent immediat
 }
 ```
 
-### Complete MCP Surface (13 Tools · 7 Resources · 3 Prompts)
+### Complete MCP Surface (15 Tools · 9 Resources · 3 Prompts)
 
 <details open>
-<summary><strong>13 MCP Tools (<code>tools/list</code>)</strong></summary>
+<summary><strong>15 MCP Tools (<code>tools/list</code>)</strong></summary>
 
 | Tool | Purpose |
 | --- | --- |
@@ -125,7 +125,9 @@ Zoll exposes **4 automatic discovery channels** so any autonomous agent immediat
 | `scan_trending_solana_pools` | Live Solana trending pool tape with deterministic pre-audit `previewRiskScore` & `maxRiskScore` filter |
 | `search_solana_pools` | Search Solana DEX pools by ticker, name, or mint address (including tokenized stocks like `NVDAx`, `TSLAx`) |
 | `inspect_spl_contract` | Zero-x402-cost (`$0`) live Helius SPL / Token-2022 honeypot & Top-10 holder pre-check |
-| `inspect_rwa_and_perp_oracle` | Zero-x402-cost (`$0`) CoinGecko RWA/Derivatives + Hyperliquid (Main & HIP-3 `xyz` equity perps) oracle, funding APR, basis & OI check |
+| `inspect_rwa_and_perp_oracle` | Zero-x402-cost (`$0`) CoinGecko RWA/Derivatives + Hyperliquid (Main & 5 HIP-3 DEXs: `xyz`, `flx`, `vntl`, `hyna`, `km`) oracle, funding APR, basis & OI lookup |
+| `analyze_perp_and_rwa_microstructure` | Zero-x402-cost (`$0`) Deep Hyperliquid 20-level L2 CLOB depth & `$10k–$1M` slippage ladder, 7d funding regime, 3-venue predicted funding (HL/Binance/Bybit), 24h realized vol/VWAP, CoinGecko multi-venue RWA tickers, and fee/slippage-adjusted DEX/CEX/Perp spatial, cash-and-carry & funding arbitrage |
+| `scan_perp_funding_and_rwa_alpha` | Zero-x402-cost (`$0`) Autonomous cross-venue scanner across ~460+ Hyperliquid markets (crypto, equities, pre-IPO `OPENAI`/`ANTHROPIC`/`SPACEX`, macro `US500`/`USBOND`) + CoinGecko RWAs/Derivatives for ranked arbitrage edges, 3-venue funding carry, squeezes & OI surges |
 | `simulate_slippage_ladder` | Exact AMM slippage ladder, Max Safe Clip, and TWAP split-order chunking (`chunksNeeded`, `recommendedChunkUsd`) |
 | `compare_solana_candidates` | Audit and rank 1–5 candidate tokens side-by-side within `BudgetGuard` |
 | `sweep_trending_alpha` | Autonomous Top-N trending sweep bucketed into `SAFE_TO_TRADE`, `CAPPED`, and `REJECTED_TRAPS` |
@@ -138,16 +140,18 @@ Zoll exposes **4 automatic discovery channels** so any autonomous agent immediat
 </details>
 
 <details>
-<summary><strong>7 MCP Resources (<code>resources/read</code>) &amp; 3 Built-In Prompts (<code>prompts/get</code>)</strong></summary>
+<summary><strong>9 MCP Resources (<code>resources/read</code>) &amp; 3 Built-In Prompts (<code>prompts/get</code>)</strong></summary>
 
 **Resources:**
 - `zoll://ledger/summary` — Live ROI spend & `BudgetGuard` limits
 - `zoll://trending/solana` — Live Solana trending pool tape
 - `zoll://audit/latest` — Latest slot-bound Ed25519 Clearing Certificate
 - `zoll://alpenglow/telemetry` — Live Alpenglow Votor consensus telemetry
-- `zoll://policy/thresholds` — Exact 10-check weights, hard-veto rules, and AMM slippage formula
+- `zoll://policy/thresholds` — Exact 11-check weights, hard-veto rules, and AMM slippage formula
 - `zoll://attestation/pubkey` — Zoll's Ed25519 public key (`keyId`, SPKI base64, PEM) for offline verification
 - `zoll://system/health` — Live CoinGecko, Helius, Ed25519, and `BudgetGuard` status
+- `zoll://rwa-perp/board` — Live CoinGecko RWA Stocks × Hyperliquid HIP-3 & Main Perps board
+- `zoll://hyperliquid/funding-scanner` — Live DEX/CEX/HL arbitrage edges, 3-venue funding spreads, squeezes & pre-IPO perps
 
 **Prompts:**
 - `pre_trade_due_diligence` — 4-step institutional clearance workflow (`inspect_spl_contract` → `audit_solana_token` → `verify_signed_receipt` → `verify_memo_grounding`)
@@ -176,7 +180,7 @@ npm start
 # 2. Or start the MCP Server over stdio directly
 npm run mcp
 
-# 3. Run the 25-test security, verification & secret-hygiene suite
+# 3. Run the 26-test security, verification & secret-hygiene suite
 npm test
 ```
 
@@ -198,7 +202,7 @@ npm test
 - **Hard `BudgetGuard` circuit breaker:** Enforces isolated per-audit (`$0.025`) and per-session (`$0.50`) USDC spending caps *before* signing any x402 payment (with single-refund protection against non-2xx double-refunds), returning HTTP `402 BUDGET_EXCEEDED` on breach.
 - **Pinned Ed25519 & fail-closed slot TTL:** Receipt verification pins Zoll's trusted Ed25519 SPKI key with `crypto.timingSafeEqual`, authenticates `finalizedSlot`, `validUntilSlot`, `finalizedBlockhash`, and `reasonsDigest` inside the signed canonical payload, fails closed on missing/stale slots, and refuses swap envelopes on expired passports.
 - **Strict secret redaction & localhost CORS:** `.env` and `data/` (local ledger & Ed25519 key) are gitignored; Helius RPC URLs are always redacted to `?api-key=<redacted>` across wire logs, provenance records, and error messages; HTTP CORS is restricted to exact `localhost` / `127.0.0.1` origins and the spend ledger rejects duplicate `auditId` overwrites (`409 AUDIT_ID_CONFLICT`).
-- **Verified CI:** `tests/test_guard.mjs` runs **25 automated tests** covering x402 v2 header decoding, `BudgetGuard` concurrency & single-refund invariants, 11-check scoring (including CoinGecko RWA/Derivatives + Hyperliquid Main & HIP-3 `xyz` oracle depeg veto), adversarial Hallucination Polygraph evasion resistance, Jupiter Guard, Helius SPL/Token-2022 + Ghost Liquidity + Alpenglow Votor parsing, Round-Trip Honeypot detection, Ed25519 pubkey pinning & slot-TTL tamper detection, zero-dep Solana `v0` `Ed25519SigVerify` precompile compilation & `simulateTransaction` validator proofs, MCP stdio + HTTP `/mcp` + `/llms.txt`, and a repo-wide secret & local-path leak scan.
+- **Verified CI:** `tests/test_guard.mjs` runs **26 automated tests** covering x402 v2 header decoding, `BudgetGuard` concurrency & single-refund invariants, 11-check scoring (including CoinGecko RWA/Derivatives + Hyperliquid Main & 5 HIP-3 DEX oracle depeg veto), deep Hyperliquid L2 CLOB slippage + 7d funding regime + fee/slippage-adjusted DEX/CEX/HL arbitrage, adversarial Hallucination Polygraph evasion resistance, Jupiter Guard, Helius SPL/Token-2022 + Ghost Liquidity + Alpenglow Votor parsing, Round-Trip Honeypot detection, Ed25519 pubkey pinning & slot-TTL tamper detection, zero-dep Solana `v0` `Ed25519SigVerify` precompile compilation & `simulateTransaction` validator proofs, MCP stdio + HTTP `/mcp` + `/llms.txt`, and a repo-wide secret & local-path leak scan.
 
 ---
 

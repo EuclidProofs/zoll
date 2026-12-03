@@ -390,6 +390,72 @@ export const MCP_TOOLS = Object.freeze([
     },
   },
   {
+    name: 'analyze_perp_and_rwa_microstructure',
+    description:
+      'Zero-x402-cost ($0) Deep Institutional Microstructure & DEX/CEX/Hyperliquid Arbitrage Dossier for any crypto perp (SOL, JUP, BTC, HYPE), Solana tokenized stock (NVDAx, TSLAx, AAPLx), HIP-3 pre-IPO perp (vntl:OPENAI, vntl:ANTHROPIC, vntl:SPACEX), or macro perp (km:US500, km:USBOND, xyz:GOLD). Returns 20-level Hyperliquid L2 orderbook depth & exact $10k-$1M CLOB slippage ladder, 7-day hourly funding regime & carry, 3-venue predicted funding (Hyperliquid vs Binance vs Bybit), 24h realized volatility & VWAP, CoinGecko multi-venue CEX/DEX RWA tickers, and fee- & slippage-adjusted DEX/CEX/Perp spatial, cash-and-carry, and funding arbitrage calculations.',
+    inputSchema: {
+      type: 'object',
+      required: ['symbol'],
+      properties: {
+        symbol: {
+          type: 'string',
+          description: 'Asset ticker or explicit Hyperliquid HIP-3 market (e.g. "NVDAx", "SOL", "JUP", "xyz:TSLA", "vntl:OPENAI", "km:US500").',
+        },
+        spotPriceUsd: {
+          type: 'number',
+          description: 'Optional Solana DEX spot price in USD to compute exact Solana DEX <-> CEX <-> Hyperliquid spatial and cash-and-carry arbitrage.',
+          minimum: 0,
+        },
+        orderSizeUsd: {
+          type: 'number',
+          description: 'Trade clip size in USD for net arbitrage profit and L2 CLOB slippage calculation (default 10000).',
+          default: 10000,
+          minimum: 100,
+        },
+        fundingLookbackHours: {
+          type: 'number',
+          description: 'Hours of Hyperliquid historical hourly funding to analyze (6-336, default 168 = 7 days).',
+          default: 168,
+          minimum: 6,
+          maximum: 336,
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'scan_perp_funding_and_rwa_alpha',
+    description:
+      'Zero-x402-cost ($0) Autonomous Cross-Venue Alpha, Arbitrage & Squeeze Scanner across ~460+ Hyperliquid Perps (Main + HIP-3 xyz/flx/vntl/hyna/km), 235 3-venue predicted funding rates (HL vs Binance vs Bybit), 100 CoinGecko RWAs, and 150 CoinGecko Derivatives Underlyings. Returns ranked fee-adjusted DEX/CEX/HIP-3 arbitrage opportunities, 3-venue funding carry spreads with breakeven hours, extreme funding squeezes, mark-oracle basis dislocations, pre-IPO/macro perps (OpenAI, Anthropic, SpaceX, US500, USBOND), and 1h/24h OI momentum leaders.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: {
+          type: 'number',
+          description: 'Max ranked rows per signal category (1-30, default 10).',
+          default: 10,
+          minimum: 1,
+          maximum: 30,
+        },
+        minOiUsd: {
+          type: 'number',
+          description: 'Minimum Hyperliquid Open Interest in USD to filter illiquid noise (default 250000).',
+          default: 250000,
+          minimum: 0,
+        },
+        offline: {
+          type: 'boolean',
+          default: false,
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'verify_memo_grounding',
     description:
       'Adversarial Hallucination Grounding Gate: verify every numeric claim in an AI research memo against an AuditReceipt cryptographic provenance map (provided as receiptJson or resolved by auditId).',
@@ -485,6 +551,18 @@ export const MCP_RESOURCES = Object.freeze([
     uri: 'zoll://system/health',
     name: 'Zoll Runtime & Upstream Health',
     description: 'Live connectivity status for CoinGecko x402/Pro, Helius Solana Mainnet RPC, Ed25519 attestation signer, and BudgetGuard limits.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://rwa-perp/board',
+    name: 'CoinGecko RWA Stocks × Hyperliquid HIP-3 & Main Perp Board',
+    description: 'Live cross-venue board pairing CoinGecko tokenized equities with Hyperliquid HIP-3 (xyz/flx/vntl/km) & Main Perp oracle prices, 1h/APR funding, 3-venue predicted funding, and open interest.',
+    mimeType: 'application/json',
+  },
+  {
+    uri: 'zoll://hyperliquid/funding-scanner',
+    name: 'Cross-Venue Arbitrage, Funding Squeeze & Pre-IPO Perp Scanner',
+    description: 'Live ranked DEX/CEX/Hyperliquid arbitrage edges, 3-venue predicted funding spreads (HL vs Binance vs Bybit), extreme funding squeezes, mark-oracle basis dislocations, pre-IPO perps (OpenAI/Anthropic/SpaceX), and CoinGecko 24h OI momentum leaders.',
     mimeType: 'application/json',
   },
 ]);
@@ -1071,6 +1149,39 @@ async function executeToolCall(name, rawArgs, ctx) {
     return makeToolResult(board, false);
   }
 
+  if (name === 'analyze_perp_and_rwa_microstructure') {
+    if (!ctx.rwaPerp) {
+      return makeToolResult({ ok: false, error: 'RWA/Perp oracle client not initialized' }, true);
+    }
+    const symbol = typeof args.symbol === 'string' ? args.symbol.trim() : '';
+    if (!symbol) {
+      return makeToolResult({ ok: false, error: 'symbol (non-empty string) is required' }, true);
+    }
+    const clipUsd = safeNum(args.orderSizeUsd, 10_000);
+    const orderSizesUsd =
+      clipUsd >= 100 ? [...new Set([clipUsd, 10_000, 50_000, 250_000, 1_000_000])].sort((a, b) => a - b) : undefined;
+    const deep = await ctx.rwaPerp.getDeepAssetIntelligence({
+      symbol,
+      spotPriceUsd: safeNum(args.spotPriceUsd, 0),
+      fundingLookbackHours: safeNum(args.fundingLookbackHours, 168),
+      orderSizesUsd,
+      offline: Boolean(args.offline || ctx.client.config.offline),
+    });
+    return makeToolResult(deep, false);
+  }
+
+  if (name === 'scan_perp_funding_and_rwa_alpha') {
+    if (!ctx.rwaPerp) {
+      return makeToolResult({ ok: false, error: 'RWA/Perp oracle client not initialized' }, true);
+    }
+    const scan = await ctx.rwaPerp.scanFundingAndBasisSignals({
+      limit: safeNum(args.limit, 10),
+      minOiUsd: safeNum(args.minOiUsd, 250_000),
+      offline: Boolean(args.offline || ctx.client.config.offline),
+    });
+    return makeToolResult(scan, false);
+  }
+
   if (name === 'verify_memo_grounding') {
     const memoText = args.memoText;
     if (typeof memoText !== 'string' || !memoText.trim()) {
@@ -1436,6 +1547,29 @@ export async function handleMcpMessage(rawMessage, ctx) {
       };
       return makeRpcSuccess(id, {
         contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(health, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://rwa-perp/board') {
+      const board = activeCtx.rwaPerp
+        ? await activeCtx.rwaPerp.fetchRwaAndPerpBoard({
+            assetType: 'stock',
+            limit: 15,
+            offline: Boolean(activeCtx.client.config.offline),
+          })
+        : { ok: false, error: 'RWA/Perp client unavailable' };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(board, null, 2) }],
+      });
+    }
+    if (uri === 'zoll://hyperliquid/funding-scanner') {
+      const scan = activeCtx.rwaPerp
+        ? await activeCtx.rwaPerp.scanFundingAndBasisSignals({
+            limit: 12,
+            offline: Boolean(activeCtx.client.config.offline),
+          })
+        : { ok: false, error: 'RWA/Perp client unavailable' };
+      return makeRpcSuccess(id, {
+        contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(scan, null, 2) }],
       });
     }
     return makeRpcError(id, -32602, `Unknown resource URI: ${uri}`);

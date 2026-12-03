@@ -50,9 +50,14 @@ import {
 } from '../src/heliusClient.mjs';
 import {
   RwaPerpOracleClient,
+  analyzeCandles,
+  analyzeFundingHistory,
+  analyzeL2Book,
+  computeCrossVenueArbitrage,
   computeCrossVenueOracleMetrics,
   normalizeUnderlyingCandidates,
   parseHyperliquidMetaAndCtxs,
+  parsePredictedFundings,
 } from '../src/rwaPerpClient.mjs';
 import {
   SOLANA_ED25519_PROGRAM_ID,
@@ -877,17 +882,19 @@ test('7a. MCP Server JSON-RPC 2.0 in-process lifecycle and all 4 grounded tools'
     'get_alpenglow_telemetry',
     'build_verified_swap_envelope',
     'inspect_rwa_and_perp_oracle',
+    'analyze_perp_and_rwa_microstructure',
+    'scan_perp_funding_and_rwa_alpha',
     'verify_memo_grounding',
     'verify_signed_receipt',
     'get_x402_spend_ledger',
   ]);
 
-  // resources/list returns all 7 resources & prompts/list returns all 3 playbooks
+  // resources/list returns all 9 resources & prompts/list returns all 3 playbooks
   const resListResp = await handleMcpMessage(
     { jsonrpc: '2.0', id: 20, method: 'resources/list', params: {} },
     ctx,
   );
-  assert.equal(resListResp.result.resources.length, 7);
+  assert.equal(resListResp.result.resources.length, 9);
 
   const promptsListResp = await handleMcpMessage(
     { jsonrpc: '2.0', id: 21, method: 'prompts/list', params: {} },
@@ -1195,7 +1202,7 @@ test('7b. MCP Server live stdio subprocess framing emits clean JSON-RPC 2.0 on s
   assert.equal(responses[0].id, 101);
   assert.equal(responses[0].result.serverInfo.name, 'zoll');
   assert.equal(responses[1].id, 102);
-  assert.equal(responses[1].result.tools.length, 13);
+  assert.equal(responses[1].result.tools.length, 15);
   assert.equal(responses[2].id, 103);
   const parsedAudit = JSON.parse(responses[2].result.content[0].text);
   assert.equal(parsedAudit.verdict, 'ALLOW');
@@ -1449,8 +1456,8 @@ test('10. Ed25519 Clearing Certificate signing detects verdict & provenance tamp
 
   const mcpInfoRes = await dispatchHttp(server, { method: 'GET', url: '/mcp' });
   assert.equal(mcpInfoRes.statusCode, 200);
-  assert.equal(mcpInfoRes.json.tools.length, 13);
-  assert.equal(mcpInfoRes.json.resources.length, 7);
+  assert.equal(mcpInfoRes.json.tools.length, 15);
+  assert.equal(mcpInfoRes.json.resources.length, 9);
   assert.equal(mcpInfoRes.json.prompts.length, 3);
 
   const mcpPostRes = await dispatchHttp(server, {
@@ -1460,7 +1467,7 @@ test('10. Ed25519 Clearing Certificate signing detects verdict & provenance tamp
   });
   assert.equal(mcpPostRes.statusCode, 200);
   assert.equal(mcpPostRes.json.id, 77);
-  assert.equal(mcpPostRes.json.result.tools.length, 13);
+  assert.equal(mcpPostRes.json.result.tools.length, 15);
 });
 
 test('11. Live Jupiter slippage ladder fetches 5-point multi-pool quotes in parallel and handles partial no-route gracefully', async () => {
@@ -2608,4 +2615,171 @@ test('21. CoinGecko RWA/Derivatives + Hyperliquid (Main & HIP-3 xyz) Oracle Chec
   assert.equal(mcpRwaData.ok, true);
   assert.equal(mcpRwaData.matched, true);
   assert.equal(mcpRwaData.hyperliquid.market, 'xyz:NVDA');
+});
+
+test('22. Deep Hyperliquid L2 orderbook, 7d funding regime, 3-venue predicted funding, DEX/CEX/HL arbitrage & MCP Tools #14-#15 + Resources #8-#9', async () => {
+  // 1. parsePredictedFundings (HL vs Binance vs Bybit)
+  const predMap = parsePredictedFundings([
+    [
+      'SOL',
+      [
+        ['BinPerp', { fundingRate: '-0.00000374', fundingIntervalHours: 8, nextFundingTime: 1796284800000 }],
+        ['HlPerp', { fundingRate: '-0.0000183688', fundingIntervalHours: 1, nextFundingTime: 1796256000000 }],
+        ['BybitPerp', { fundingRate: '-0.00004617', fundingIntervalHours: 8, nextFundingTime: 1796284800000 }],
+      ],
+    ],
+  ]);
+  const solPred = predMap.get('SOL');
+  assert.ok(solPred);
+  assert.equal(solPred.bestLongVenue, 'HlPerp');
+  assert.equal(solPred.bestShortVenue, 'BinPerp');
+  assert.ok(solPred.maxVenueSpreadAprPct > 15, `Expected >15% APR spread, got ${solPred.maxVenueSpreadAprPct}`);
+
+  // 2. analyzeL2Book: exact spread, depth, imbalance & $10k-$250k slippage
+  const book = analyzeL2Book(
+    {
+      coin: 'xyz:NVDA',
+      time: Date.now(),
+      levels: [
+        [
+          { px: '150.00', sz: '200', n: 4 }, // $30,000
+          { px: '149.85', sz: '1000', n: 10 }, // $149,850
+          { px: '149.50', sz: '2000', n: 12 }, // $299,000
+        ],
+        [
+          { px: '150.03', sz: '150', n: 3 }, // $22,504.50
+          { px: '150.18', sz: '1000', n: 9 }, // $150,180
+          { px: '150.55', sz: '2000', n: 11 }, // $301,100
+        ],
+      ],
+    },
+    [10_000, 100_000, 1_000_000],
+  );
+  assert.equal(book.available, true);
+  assert.equal(book.spreadBps, 2);
+  assert.ok(book.depthUsd.bid50bps > 150_000);
+  assert.equal(book.slippageLadder[0].buyFullyFilled, true);
+  assert.equal(book.slippageLadder[2].buyFullyFilled, false, '$1M order should exhaust ~$473k mock top-3 levels');
+  assert.ok(book.slippageLadder[1].buyImpactBps > book.slippageLadder[0].buyImpactBps);
+
+  // 3. analyzeFundingHistory & analyzeCandles
+  const crowdedHist = analyzeFundingHistory(
+    Array.from({ length: 24 }, (_, i) => ({ fundingRate: '0.00012', time: Date.now() - i * 3600_000 })),
+  );
+  assert.equal(crowdedHist.available, true);
+  assert.equal(crowdedHist.regime, 'EXTREME_LONG_CROWD');
+  assert.ok(crowdedHist.avg24hAprPct > 100);
+
+  const vol = analyzeCandles([
+    { h: '151.0', l: '149.0', c: '150.0', v: '1000', n: 120 },
+    { h: '152.5', l: '149.5', c: '151.5', v: '1500', n: 180 },
+    { h: '151.8', l: '150.0', c: '150.5', v: '1200', n: 140 },
+  ]);
+  assert.equal(vol.available, true);
+  assert.ok(vol.realizedVolAprPct > 0);
+  assert.ok(vol.vwapPx >= 149 && vol.vwapPx <= 152.5);
+
+  // 4. computeCrossVenueArbitrage: distinguishes genuine net-positive arb from fee-eaten fake spread
+  const realArb = computeCrossVenueArbitrage({
+    symbol: 'NVDAx',
+    underlyingSymbol: 'NVDA',
+    spotPriceUsd: 149.2, // cheap Solana DEX spot
+    orderSizeUsd: 10_000,
+    rwaVenues: [
+      { market: 'Binance', pair: 'NVDAB/USDT', lastPriceUsd: 150.4, volume24hUsd: 25_000_000, spreadPct: 0.02 },
+    ],
+    hyperliquid: {
+      dex: 'xyz',
+      market: 'xyz:NVDA',
+      isHip3Rwa: true,
+      markPx: 150.5,
+      oraclePx: 150.35,
+      fundingAprPct: 12.5,
+      openInterestUsd: 320_000_000,
+    },
+    orderbook: book,
+    predictedFunding: solPred,
+  });
+  assert.ok(realArb.bestSpatialOpportunity);
+  assert.equal(realArb.bestSpatialOpportunity.actionable, true);
+  assert.equal(realArb.bestSpatialOpportunity.verdict, 'ACTIONABLE_NET_EDGE');
+  assert.ok(realArb.bestSpatialOpportunity.netEdgeBps > 20);
+  assert.ok(realArb.bestSpatialOpportunity.estimatedNetProfitUsd > 20);
+  assert.ok(realArb.cashAndCarry);
+  assert.ok(realArb.fundingArb && realArb.fundingArb.actionable === true);
+
+  const fakeTightArb = computeCrossVenueArbitrage({
+    symbol: 'NVDAx',
+    underlyingSymbol: 'NVDA',
+    spotPriceUsd: 150.2,
+    orderSizeUsd: 10_000,
+    hyperliquid: {
+      dex: 'xyz',
+      market: 'xyz:NVDA',
+      isHip3Rwa: true,
+      markPx: 150.25, // only +3.3 bps gross — eaten by fees!
+      oraclePx: 150.22,
+      fundingAprPct: 5.48,
+      openInterestUsd: 320_000_000,
+    },
+    orderbook: book,
+  });
+  assert.equal(fakeTightArb.bestSpatialOpportunity.actionable, false);
+  assert.equal(fakeTightArb.bestSpatialOpportunity.verdict, 'EATEN_BY_FEES_AND_SLIPPAGE');
+  assert.ok(fakeTightArb.bestSpatialOpportunity.netEdgeBps < 0);
+
+  // 5. HTTP /api/rwa-perp/deep, /api/rwa-perp/scanner, MCP Tools #14-#15 & Resources #8-#9
+  const server = createServer({ offline: true, persistLedger: false });
+  const deepHttp = await dispatchHttp(server, {
+    method: 'GET',
+    url: '/api/rwa-perp/deep?symbol=NVDAx&spotPriceUsd=149.1&offline=true',
+  });
+  assert.equal(deepHttp.statusCode, 200);
+  assert.equal(deepHttp.json.ok, true);
+  assert.equal(deepHttp.json.orderbook.available, true);
+  assert.ok(deepHttp.json.arbitrage.bestSpatialOpportunity.actionable);
+
+  const badDeepHttp = await dispatchHttp(server, { method: 'GET', url: '/api/rwa-perp/deep' });
+  assert.equal(badDeepHttp.statusCode, 400);
+
+  const scanHttp = await dispatchHttp(server, { method: 'GET', url: '/api/rwa-perp/scanner?offline=true' });
+  assert.equal(scanHttp.statusCode, 200);
+  assert.equal(scanHttp.json.ok, true);
+  assert.ok(scanHttp.json.topFundingArbSpreads.length >= 1);
+
+  const mcpDeep = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 970,
+      method: 'tools/call',
+      params: { name: 'analyze_perp_and_rwa_microstructure', arguments: { symbol: 'NVDAx', spotPriceUsd: 149.1, offline: true } },
+    },
+    server.appContext,
+  );
+  assert.equal(mcpDeep.result.isError, false);
+  assert.equal(JSON.parse(mcpDeep.result.content[0].text).orderbook.available, true);
+
+  const mcpScan = await handleMcpMessage(
+    {
+      jsonrpc: '2.0',
+      id: 971,
+      method: 'tools/call',
+      params: { name: 'scan_perp_funding_and_rwa_alpha', arguments: { limit: 5, offline: true } },
+    },
+    server.appContext,
+  );
+  assert.equal(mcpScan.result.isError, false);
+  assert.equal(JSON.parse(mcpScan.result.content[0].text).ok, true);
+
+  const resBoard = await handleMcpMessage(
+    { jsonrpc: '2.0', id: 972, method: 'resources/read', params: { uri: 'zoll://rwa-perp/board' } },
+    server.appContext,
+  );
+  assert.equal(JSON.parse(resBoard.result.contents[0].text).ok, true);
+
+  const resScan = await handleMcpMessage(
+    { jsonrpc: '2.0', id: 973, method: 'resources/read', params: { uri: 'zoll://hyperliquid/funding-scanner' } },
+    server.appContext,
+  );
+  assert.equal(JSON.parse(resScan.result.contents[0].text).ok, true);
 });
