@@ -1322,6 +1322,23 @@ export function createRequestHandler(ctx) {
         return;
       }
 
+      // 1f-b. GET /api/rwa-perp/search (Fast live autocomplete for RWA Stocks & ~465 Hyperliquid Perps)
+      if (method === 'GET' && pathname === '/api/rwa-perp/search') {
+        if (!ctx.rwaPerp) {
+          sendJson(req, res, 503, { ok: false, error: 'RWA/Perp oracle client unavailable' });
+          return;
+        }
+        const query = (parsedUrl.searchParams.get('q') || '').trim();
+        const scopeParam = (parsedUrl.searchParams.get('scope') || 'all').trim().toLowerCase();
+        const scope = scopeParam === 'rwa' || scopeParam === 'perps' ? scopeParam : 'all';
+        const limit = safeNum(parsedUrl.searchParams.get('limit'), 8);
+        const offline =
+          parsedUrl.searchParams.get('offline') === 'true' || Boolean(ctx.client.config.offline);
+        const resSearch = await ctx.rwaPerp.searchMarkets({ query, scope, limit, offline });
+        sendJson(req, res, 200, resSearch);
+        return;
+      }
+
       // 1g. GET /api/rwa-perp (CoinGecko RWA/Derivatives + Hyperliquid Main & HIP-3 Perp Oracle)
       if (method === 'GET' && pathname === '/api/rwa-perp') {
         if (!ctx.rwaPerp) {

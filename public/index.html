@@ -125,7 +125,7 @@
         <div class="agent-connect-title-wrap">
           <span class="agent-connect-mark mono" aria-hidden="true">+</span>
           <h2 id="agentConnectHeading" class="mono">POINT YOUR AGENT HERE</h2>
-          <span class="badge mono badge-protocol" id="mcpPingBadge">12 MCP TOOLS · 7 RESOURCES · 3 PROMPTS</span>
+          <span class="badge mono badge-protocol" id="mcpPingBadge">15 MCP TOOLS · 9 RESOURCES · 3 PROMPTS</span>
         </div>
         <div class="agent-connect-actions">
           <button type="button" id="pingMcpBtn" class="btn btn-mini mono">PING /mcp</button>
@@ -161,24 +161,39 @@
       </div>
     </section>
 
-    <!-- 2. DISPATCH & SPECIMEN COMMAND STRIP -->
+    <!-- 2. DISPATCH & DESK MODE COMMAND STRIP -->
     <section class="dispatch-strip" aria-labelledby="launcherHeading">
       <h2 id="launcherHeading" class="sr-only">Pre-Trade Risk Audit Launcher</h2>
+
+      <!-- 3-TAB SWISS DESK SWITCHER: SPOT/MEMES · RWA STOCKS · PERPS & ARB -->
+      <div class="desk-tab-bar" role="tablist" aria-label="Zoll Desk Mode">
+        <button type="button" class="desk-tab mono active" role="tab" aria-selected="true" data-desk-tab="spot">
+          <span class="tab-idx">01</span> SOLANA SPOT &amp; MEMES
+        </button>
+        <button type="button" class="desk-tab mono" role="tab" aria-selected="false" data-desk-tab="rwa">
+          <span class="tab-idx">02</span> RWA TOKENIZED STOCKS
+        </button>
+        <button type="button" class="desk-tab mono" role="tab" aria-selected="false" data-desk-tab="perps">
+          <span class="tab-idx">03</span> PERPS &amp; ARB TERMINAL
+        </button>
+        <span class="desk-tab-meta mono" id="deskModeMeta">11-CHECK CLEARING · COINGECKO x402 + HELIUS + HYPERLIQUID</span>
+      </div>
+
       <form id="auditForm" class="dispatch-form">
         <div class="dispatch-query">
-          <label for="queryInput" class="dispatch-label mono">INSTRUMENT / MINT</label>
+          <label for="queryInput" id="queryInputLabel" class="dispatch-label mono">INSTRUMENT / MINT</label>
           <div class="query-input-group">
             <input
               id="queryInput"
               type="text"
               class="text-input mono"
-              placeholder="Solana mint, ticker, or pool (e.g. JUP, BONK, Warren)…"
+              placeholder="Type Solana mint, meme, or ticker (e.g. SOL, JUP, BONK, WIF)…"
               autocomplete="off"
               spellcheck="false"
             />
             <button type="button" id="searchPoolsBtn" class="btn btn-ink-outline mono">FIND</button>
           </div>
-          <div id="searchResultsBox" class="search-dropdown hidden" role="listbox" aria-label="Pool search results"></div>
+          <div id="searchResultsBox" class="search-dropdown hidden" role="listbox" aria-label="Live search results"></div>
         </div>
 
         <div class="dispatch-param">
@@ -237,7 +252,8 @@
         </div>
       </form>
 
-      <div class="specimen-bar" role="group" aria-label="One-click comparison fixtures">
+      <!-- MODE-SPECIFIC QUICK SPECIMENS (NO OVERFLOW) -->
+      <div id="specimenBarSpot" class="specimen-bar" role="group" aria-label="Solana calibration specimens">
         <span class="specimen-label mono">CALIBRATION SPECIMENS:</span>
         <button type="button" class="btn btn-specimen fixture-allow mono" data-fixture="healthy_liquid">
           [01] HEALTHY · ALLOW
@@ -248,20 +264,39 @@
         <button type="button" class="btn btn-specimen fixture-block mono" data-fixture="rug_wash_trap">
           [03] WASH TRAP · BLOCK
         </button>
-        <button type="button" id="auditRwaNvdaBtn" class="btn btn-specimen btn-specimen-rwa mono" title="Live 11-check audit on Solana NVDAx / USDC tokenized stock + CoinGecko RWA + Hyperliquid HIP-3 xyz:NVDA">
-          [RWA] NVDAx · LIVE
-        </button>
-        <button type="button" id="openRwaBoardBtn" class="btn btn-mini mono" title="Live CoinGecko Tokenized Stocks vs Hyperliquid HIP-3 & Main Perps Funding/OI Board">
-          RWA / HL BOARD ↗
-        </button>
-        <span class="specimen-note mono">CoinGecko x402 + Helius + Hyperliquid · SHA-256 bound</span>
+        <span class="specimen-note mono">Type any Solana token above for live autocomplete · SHA-256 bound</span>
+      </div>
+
+      <div id="specimenBarRwa" class="specimen-bar hidden" role="group" aria-label="Quick RWA tokenized stocks">
+        <span class="specimen-label mono">TOKENIZED STOCKS:</span>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-rwa="NVDAx">NVDAx</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-rwa="TSLAx">TSLAx</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-rwa="AAPLx">AAPLx</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-rwa="CRCLx">CRCLx</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-rwa="MSTRx">MSTRx</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-rwa="SPCX">SPCX</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-rwa="GOLD">GOLD</button>
+        <span class="specimen-note mono">CoinGecko /rwas × Hyperliquid HIP-3 Equities · $0 x402 cost</span>
+      </div>
+
+      <div id="specimenBarPerps" class="specimen-bar hidden" role="group" aria-label="Quick Hyperliquid perps">
+        <span class="specimen-label mono">PERP QUICK-LOAD:</span>
+        <button type="button" class="btn btn-specimen mono" data-quick-perp="SOL">SOL</button>
+        <button type="button" class="btn btn-specimen mono" data-quick-perp="BTC">BTC</button>
+        <button type="button" class="btn btn-specimen mono" data-quick-perp="HYPE">HYPE</button>
+        <button type="button" class="btn btn-specimen mono" data-quick-perp="JUP">JUP</button>
+        <button type="button" class="btn btn-specimen mono" data-quick-perp="APE">APE</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-perp="vntl:OPENAI">vntl:OPENAI</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-perp="vntl:SPACEX">vntl:SPACEX</button>
+        <button type="button" class="btn btn-specimen btn-specimen-rwa mono" data-quick-perp="km:US500">km:US500</button>
+        <span class="specimen-note mono">~465+ Hyperliquid Main &amp; HIP-3 Perps · L2 CLOB + 3-Venue Funding</span>
       </div>
 
       <div id="auditErrorBanner" class="inline-alert inline-alert-error hidden mono" role="alert"></div>
     </section>
 
-    <!-- 3. ASYMMETRIC 3-COLUMN CLEARING DESK -->
-    <main class="clearing-desk">
+    <!-- 3A. SPOT & MEMES: ASYMMETRIC 3-COLUMN CLEARING DESK -->
+    <main id="clearingDeskMain" class="clearing-desk">
       <!-- LEFT RAIL: LIVE SOLANA TAPE (ZERO HORIZONTAL OVERFLOW) -->
       <aside class="rail-left" aria-labelledby="scannerHeading">
         <div class="section-bar">
@@ -532,6 +567,88 @@
         </section>
       </aside>
     </main>
+
+    <!-- 3B. RWA TOKENIZED STOCKS DESK (FULL-WIDTH, SPACIOUS SWISS LAYOUT) -->
+    <section id="rwaDeskSection" class="intel-desk hidden" aria-label="RWA Tokenized Stocks Desk">
+      <div class="intel-panel">
+        <div class="section-bar">
+          <div>
+            <h2>TOKENIZED STOCKS × HYPERLIQUID HIP-3</h2>
+            <span class="section-sub mono" id="rwaDeskMeta">Loading live CoinGecko /rwas/markets &amp; Hyperliquid HIP-3 equities…</span>
+          </div>
+          <button type="button" id="refreshRwaDeskBtn" class="btn btn-mini mono">SYNC</button>
+        </div>
+        <div class="intel-table-wrap">
+          <table class="intel-table mono">
+            <thead>
+              <tr>
+                <th>EQUITY</th>
+                <th class="num">RWA REF</th>
+                <th class="num">HIP-3</th>
+                <th class="num">APR</th>
+                <th class="num">OI / MCAP</th>
+                <th class="num">DIFF</th>
+                <th class="num">RUN</th>
+              </tr>
+            </thead>
+            <tbody id="rwaStocksTbody">
+              <tr><td colspan="7" class="table-empty">Loading live tokenized equities…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="intel-panel intel-inspector-panel">
+        <div class="section-bar">
+          <div>
+            <h2 id="rwaInspectorTitle">RWA DEEP DOSSIER &amp; ARBITRAGE</h2>
+            <span class="section-sub mono" id="rwaInspectorSub">Select or search any tokenized stock for L2 depth, funding &amp; DEX/CEX arb</span>
+          </div>
+          <button type="button" id="rwaStampSolanaBtn" class="btn btn-vermilion btn-mini mono hidden">AUDIT ON SOLANA ↗</button>
+        </div>
+        <div id="rwaInspectorBody" class="intel-inspector-body">
+          <div class="empty-state mono">Search an RWA ticker above (e.g. NVDA, TSLA, AAPL) or click INSPECT on any row.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3C. PERPS & CROSS-VENUE ARBITRAGE TERMINAL (DEDICATED SEPARATE TAB) -->
+    <section id="perpsDeskSection" class="intel-desk hidden" aria-label="Perps and Arbitrage Terminal">
+      <div class="intel-panel">
+        <div class="section-bar">
+          <div>
+            <h2>PERPS &amp; CROSS-VENUE ARBITRAGE RADAR</h2>
+            <span class="section-sub mono" id="perpsDeskMeta">Scanning ~465+ Hyperliquid perps, 3-venue predicted funding &amp; CoinGecko OI…</span>
+          </div>
+          <button type="button" id="refreshPerpsDeskBtn" class="btn btn-mini mono">SYNC</button>
+        </div>
+
+        <div class="intel-subtabs" role="tablist" aria-label="Perp scanner views">
+          <button type="button" class="intel-subtab mono active" data-perp-subtab="arb">ARBITRAGE RADAR</button>
+          <button type="button" class="intel-subtab mono" data-perp-subtab="funding3">3-VENUE FUNDING</button>
+          <button type="button" class="intel-subtab mono" data-perp-subtab="squeezes">EXTREME SQUEEZES</button>
+          <button type="button" class="intel-subtab mono" data-perp-subtab="preipo">PRE-IPO &amp; MACRO</button>
+          <button type="button" class="intel-subtab mono" data-perp-subtab="topoi">TOP PERPS BY OI</button>
+        </div>
+
+        <div id="perpsTableHost" class="intel-table-wrap">
+          <div class="empty-state mono">Loading live Hyperliquid &amp; CoinGecko derivatives radar…</div>
+        </div>
+      </div>
+
+      <div class="intel-panel intel-inspector-panel">
+        <div class="section-bar">
+          <div>
+            <h2 id="perpsInspectorTitle">PERP L2 ORDERBOOK &amp; ARB INSPECTOR</h2>
+            <span class="section-sub mono" id="perpsInspectorSub">Search any perp above (SOL, BTC, HYPE, vntl:OPENAI) or click DEEP L2</span>
+          </div>
+          <button type="button" id="perpsStampSolanaBtn" class="btn btn-cobalt btn-mini mono hidden">AUDIT SOLANA SPOT ↗</button>
+        </div>
+        <div id="perpsInspectorBody" class="intel-inspector-body">
+          <div class="empty-state mono">Loading live Hyperliquid L2 orderbook, 7d funding regime &amp; arbitrage model…</div>
+        </div>
+      </div>
+    </section>
   </div>
 
   <!-- SLIDE-OVER FORENSIC PROOF DOSSIER -->

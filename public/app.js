@@ -14,6 +14,8 @@ const MODE_META = Object.freeze({
 const state = {
   health: null,
   selectedMode: 'auto',
+  activeDeskTab: 'spot',
+  activePerpSubtab: 'arb',
   trendingPools: [],
   currentAudit: null,
   currentMemo: '',
@@ -22,6 +24,12 @@ const state = {
   wireFeed: [],
   wireIdsSeen: new Set(),
   isAuditing: false,
+  searchTimer: null,
+  searchSeq: 0,
+  rwaBoardData: null,
+  perpScannerData: null,
+  selectedRwaSymbol: null,
+  selectedPerpSymbol: null,
 };
 
 const els = {
@@ -100,8 +108,28 @@ const els = {
   provenanceCountTag: document.getElementById('provenanceCountTag'),
   riskMatrixHeading: document.getElementById('riskMatrixHeading'),
   riskCardsGrid: document.getElementById('riskCardsGrid'),
-  auditRwaNvdaBtn: document.getElementById('auditRwaNvdaBtn'),
-  openRwaBoardBtn: document.getElementById('openRwaBoardBtn'),
+  deskModeMeta: document.getElementById('deskModeMeta'),
+  queryInputLabel: document.getElementById('queryInputLabel'),
+  specimenBarSpot: document.getElementById('specimenBarSpot'),
+  specimenBarRwa: document.getElementById('specimenBarRwa'),
+  specimenBarPerps: document.getElementById('specimenBarPerps'),
+  clearingDeskMain: document.getElementById('clearingDeskMain'),
+  rwaDeskSection: document.getElementById('rwaDeskSection'),
+  perpsDeskSection: document.getElementById('perpsDeskSection'),
+  rwaDeskMeta: document.getElementById('rwaDeskMeta'),
+  refreshRwaDeskBtn: document.getElementById('refreshRwaDeskBtn'),
+  rwaStocksTbody: document.getElementById('rwaStocksTbody'),
+  rwaInspectorTitle: document.getElementById('rwaInspectorTitle'),
+  rwaInspectorSub: document.getElementById('rwaInspectorSub'),
+  rwaStampSolanaBtn: document.getElementById('rwaStampSolanaBtn'),
+  rwaInspectorBody: document.getElementById('rwaInspectorBody'),
+  perpsDeskMeta: document.getElementById('perpsDeskMeta'),
+  refreshPerpsDeskBtn: document.getElementById('refreshPerpsDeskBtn'),
+  perpsTableHost: document.getElementById('perpsTableHost'),
+  perpsInspectorTitle: document.getElementById('perpsInspectorTitle'),
+  perpsInspectorSub: document.getElementById('perpsInspectorSub'),
+  perpsStampSolanaBtn: document.getElementById('perpsStampSolanaBtn'),
+  perpsInspectorBody: document.getElementById('perpsInspectorBody'),
   rwaPerpBand: document.getElementById('rwaPerpBand'),
   rwaPerpBadge: document.getElementById('rwaPerpBadge'),
   rwaPerpMeta: document.getElementById('rwaPerpMeta'),
@@ -1331,28 +1359,67 @@ async function loadTrending() {
   }
 }
 
-async function runPoolSearch() {
+async function runPoolSearch({ silent = false } = {}) {
   const q = els.queryInput.value.trim();
   if (!q) {
     els.searchResultsBox.classList.add('hidden');
     return;
   }
-  els.searchPoolsBtn.disabled = true;
+  const reqSeq = ++state.searchSeq;
+  if (!silent) els.searchPoolsBtn.disabled = true;
+
   try {
-    const params = new URLSearchParams({ q, limit: '6' });
+    // Mode-aware search: Spot/Memes -> Solana pools; RWA -> Tokenized Stocks; Perps -> ~465 Hyperliquid Perps
+    if (state.activeDeskTab === 'rwa' || state.activeDeskTab === 'perps') {
+      const scope = state.activeDeskTab === 'rwa' ? 'rwa' : 'perps';
+      const params = new URLSearchParams({ q, scope, limit: '8' });
+      const data = await apiJson(`/api/rwa-perp/search?${params.toString()}`);
+      if (reqSeq !== state.searchSeq) return;
+      const items = Array.isArray(data.results) ? data.results : [];
+      if (items.length === 0) {
+        els.searchResultsBox.innerHTML = `<div class="search-item muted-sm">No matching ${scope === 'rwa' ? 'RWA tokenized stocks' : 'Hyperliquid perps'} found for "${escapeHtml(q)}".</div>`;
+      } else {
+        els.searchResultsBox.innerHTML = items
+          .map(
+            (it) => `
+            <div class="search-item" role="option" data-search-kind="${escapeHtml(it.kind)}" data-symbol="${escapeHtml(it.kind === 'rwa' ? it.symbol : it.market)}" data-underlying="${escapeHtml(it.underlying)}">
+              <div>
+                <div class="pool-pair">
+                  ${escapeHtml(it.kind === 'rwa' ? `${it.underlying} (${it.symbol})` : it.market)}
+                  <span class="intel-pill" style="margin-left:5px;">${escapeHtml(it.dex.toUpperCase())}</span>
+                </div>
+                <div class="pool-dex mono">${escapeHtml(it.name)}</div>
+              </div>
+              <div class="mono" style="text-align:right;font-size:11px;">
+                <div>${escapeHtml(fmtUsd(it.priceUsd))}</div>
+                <div class="muted-xs">
+                  ${it.fundingAprPct != null ? `APR ${escapeHtml(fmtPct(it.fundingAprPct, true))} · ` : ''}OI ${escapeHtml(fmtUsd(it.openInterestUsd, true))}
+                </div>
+              </div>
+            </div>
+          `,
+          )
+          .join('');
+      }
+      els.searchResultsBox.classList.remove('hidden');
+      return;
+    }
+
+    const params = new URLSearchParams({ q, limit: '8' });
     if (state.selectedMode && state.selectedMode !== 'auto') {
       params.set('mode', state.selectedMode);
     }
     const data = await apiJson(`/api/search?${params.toString()}`);
+    if (reqSeq !== state.searchSeq) return;
     if (data.wireEntry) appendWireEntries(data.wireEntry);
     const pools = Array.isArray(data.pools) ? data.pools : [];
     if (pools.length === 0) {
-      els.searchResultsBox.innerHTML = '<div class="search-item muted-sm">No matching Solana pools found.</div>';
+      els.searchResultsBox.innerHTML = `<div class="search-item muted-sm">No matching Solana pools found for "${escapeHtml(q)}".</div>`;
     } else {
       els.searchResultsBox.innerHTML = pools
         .map(
           (p) => `
-          <div class="search-item" role="option" data-mint="${escapeHtml(p.mintAddress || p.symbol)}" data-fixture="${escapeHtml(p.fixtureId || '')}">
+          <div class="search-item" role="option" data-search-kind="spot" data-mint="${escapeHtml(p.mintAddress || p.symbol)}" data-fixture="${escapeHtml(p.fixtureId || '')}">
             <div>
               <div class="pool-pair">${escapeHtml(p.name)}</div>
               <div class="pool-dex mono">${escapeHtml(p.dexId)} · ${escapeHtml(shortAddr(p.mintAddress, 6, 5))}</div>
@@ -1368,10 +1435,22 @@ async function runPoolSearch() {
     }
     els.searchResultsBox.classList.remove('hidden');
   } catch (err) {
-    showAuditError(`Pool search failed: ${err.message}`);
+    if (!silent) showAuditError(`Search failed: ${err.message}`);
   } finally {
-    els.searchPoolsBtn.disabled = false;
+    if (!silent) els.searchPoolsBtn.disabled = false;
   }
+}
+
+function scheduleLiveSearch() {
+  if (state.searchTimer) clearTimeout(state.searchTimer);
+  const q = els.queryInput.value.trim();
+  if (q.length < 2) {
+    els.searchResultsBox.classList.add('hidden');
+    return;
+  }
+  state.searchTimer = setTimeout(() => {
+    runPoolSearch({ silent: true });
+  }, 220);
 }
 
 function renderAlpenglowBadge(ag) {
@@ -1713,256 +1792,492 @@ function renderRwaPerpBand(receipt) {
   `;
 }
 
-async function openRwaPerpBoardDossier() {
-  els.drawerTitle.textContent = 'RWA × Hyperliquid Arbitrage, L2 & Perp Intelligence';
-  els.drawerContent.innerHTML =
-    '<div class="empty-state mono">Scanning ~460+ Hyperliquid Perps (Main + HIP-3 xyz/flx/vntl/hyna/km), 3-venue funding (HL/Binance/Bybit) &amp; CoinGecko RWAs…</div>';
-  openProvenanceDrawer();
+function formatVenueLabel(v) {
+  const s = String(v || '');
+  if (s === 'HlPerp') return 'Hyperliquid';
+  if (s === 'BinPerp') return 'Binance';
+  if (s === 'BybitPerp') return 'Bybit';
+  if (s === 'CG_RWA_SPOT') return 'CG RWA Spot';
+  if (s.startsWith('HL_')) return `HL ${s.slice(3)}`;
+  return s;
+}
 
+function formatArbTypePill(type) {
+  if (type === '3_VENUE_FUNDING_CARRY') return '<span class="intel-pill intel-pill-green">3-VEN CARRY</span>';
+  if (type === 'RWA_SPOT_VS_HIP3_PERP') return '<span class="intel-pill">RWA × HIP-3</span>';
+  if (type === 'HIP3_CROSS_DEX_PERP') return '<span class="intel-pill intel-pill-warn">HIP-3 ARB</span>';
+  return `<span class="intel-pill">${escapeHtml(type || 'ARB')}</span>`;
+}
+
+async function loadDeepAssetIntoInspector(symbol, target) {
+  const isRwa = target === 'rwa';
+  const titleEl = isRwa ? els.rwaInspectorTitle : els.perpsInspectorTitle;
+  const subEl = isRwa ? els.rwaInspectorSub : els.perpsInspectorSub;
+  const bodyEl = isRwa ? els.rwaInspectorBody : els.perpsInspectorBody;
+  const auditBtn = isRwa ? els.rwaStampSolanaBtn : els.perpsStampSolanaBtn;
+  if (!bodyEl) return;
+
+  const cleanSym = String(symbol || '').trim();
+  if (!cleanSym) return;
+  if (isRwa) state.selectedRwaSymbol = cleanSym;
+  else state.selectedPerpSymbol = cleanSym;
+
+  if (titleEl) titleEl.textContent = `${isRwa ? 'RWA DOSSIER' : 'PERP INSPECTOR'} · ${cleanSym.toUpperCase()}`;
+  if (subEl) subEl.textContent = 'Querying live Hyperliquid L2 book, 7d funding history, 24h vol & arbitrage…';
+  bodyEl.innerHTML = `<div class="empty-state mono">Computing live L2 CLOB slippage, 7d funding regime &amp; cross-venue arbitrage for <strong>${escapeHtml(cleanSym)}</strong>…</div>`;
+
+  const clipUsd = Math.max(100, num(els.orderSizeInput?.value, 10000));
   try {
-    const [board, scan] = await Promise.all([
-      apiJson('/api/rwa-perp?assetType=stock&limit=12'),
-      apiJson('/api/rwa-perp/scanner?limit=10'),
-    ]);
-    const stocks = Array.isArray(board.rwaStocks) ? board.rwaStocks : [];
-    const preIpo = Array.isArray(board.hip3PreIpoAndMacro) ? board.hip3PreIpoAndMacro : [];
-    const arbs = Array.isArray(scan.crossVenueArbOpportunities) ? scan.crossVenueArbOpportunities : [];
-    const fundArbs = Array.isArray(scan.topFundingArbSpreads) ? scan.topFundingArbSpreads : [];
-    const squeezes = Array.isArray(scan.extremeFundingSqueezes) ? scan.extremeFundingSqueezes : [];
-    const counts = scan.counts || board.counts || {};
+    const params = new URLSearchParams({
+      symbol: cleanSym,
+      orderSizeUsd: String(clipUsd),
+    });
+    const d = await apiJson(`/api/rwa-perp/deep?${params.toString()}`);
+    const hl = d.hyperliquid || null;
+    const rwa = d.rwa || null;
+    const cgD = d.coingeckoDerivatives || null;
+    const ob = d.orderbook || {};
+    const fh = d.fundingHistory || {};
+    const vol = d.volatility24h || {};
+    const arb = d.arbitrage || {};
+    const bestArb = arb.bestSpatialOpportunity;
+    const cc = arb.cashAndCarry;
+    const fa = arb.fundingArb;
+    const venues = Array.isArray(d.rwaVenues) ? d.rwaVenues : [];
 
-    const arbRows = arbs
+    const displaySym = hl?.market || d.underlyingSymbol || cleanSym;
+    if (titleEl) titleEl.textContent = `${isRwa ? 'RWA DOSSIER' : 'PERP INSPECTOR'} · ${displaySym}`;
+    if (subEl) {
+      const tags = [
+        rwa ? `CoinGecko RWA (${rwa.symbol})` : null,
+        hl ? `Hyperliquid ${hl.isHip3Rwa ? `HIP-3 ${hl.dex.toUpperCase()}` : 'Main Perp'}` : null,
+        cgD ? 'CG Derivatives' : null,
+      ].filter(Boolean);
+      subEl.textContent = tags.join(' · ') || 'Cross-venue dossier';
+    }
+
+    if (auditBtn) {
+      const solQuery = rwa ? `${rwa.symbol}x` : d.underlyingSymbol || cleanSym.replace(/^[a-z]+:/i, '');
+      auditBtn.dataset.auditTarget = solQuery;
+      auditBtn.textContent = `AUDIT ${solQuery} ON SOLANA ↗`;
+      auditBtn.classList.remove('hidden');
+    }
+
+    const refPrice = rwa?.referencePriceUsd || hl?.oraclePx || cgD?.currentPriceUsd || null;
+    const slipRows = (ob.slippageLadder || [])
+      .map(
+        (r) => `
+          <tr>
+            <td><strong>${escapeHtml(fmtUsd(r.orderSizeUsd, true))}</strong></td>
+            <td class="num">${escapeHtml(String(r.buyImpactBps))} bps${r.buyFullyFilled ? '' : ' <span style="color:var(--vermilion);">(part)</span>'}</td>
+            <td class="num">${escapeHtml(String(r.sellImpactBps))} bps${r.sellFullyFilled ? '' : ' <span style="color:var(--vermilion);">(part)</span>'}</td>
+          </tr>
+        `,
+      )
+      .join('');
+
+    const rwaVenueRows = venues
+      .slice(0, 6)
+      .map(
+        (v) => `
+          <tr>
+            <td><strong>${escapeHtml(v.market)}</strong><div class="intel-asset-sub">${escapeHtml(v.pair)}</div></td>
+            <td class="num">${escapeHtml(fmtUsd(v.lastPriceUsd))}</td>
+            <td class="num">${escapeHtml(fmtUsd(v.volume24hUsd, true))}</td>
+            <td class="num">${v.spreadPct != null ? `${escapeHtml(String(v.spreadPct))}%` : '—'}</td>
+          </tr>
+        `,
+      )
+      .join('');
+
+    bodyEl.innerHTML = `
+      <div class="deep-kpi-grid mono">
+        <div class="deep-kpi">
+          <span>${rwa ? 'CG RWA REF' : 'HL ORACLE'}</span>
+          <strong>${refPrice != null ? escapeHtml(fmtUsd(refPrice)) : '—'}</strong>
+          <small>${hl ? `Mark ${escapeHtml(fmtUsd(hl.markPx))} (${escapeHtml(fmtPct(hl.basisPct, true))})` : 'No HL perp'}</small>
+        </div>
+        <div class="deep-kpi">
+          <span>HL FUNDING (APR)</span>
+          <strong style="color:${Math.abs(hl?.fundingAprPct ?? 0) >= 50 ? 'var(--vermilion)' : 'var(--ink)'};">${hl ? escapeHtml(fmtPct(hl.fundingAprPct, true)) : '—'}</strong>
+          <small>${fh.available ? `${escapeHtml(fh.regime)} · 7d ${escapeHtml(fmtPct(fh.avgPeriodAprPct, true))}` : 'No history'}</small>
+        </div>
+        <div class="deep-kpi">
+          <span>HYPERLIQUID OI</span>
+          <strong>${hl ? escapeHtml(fmtUsd(hl.openInterestUsd, true)) : '—'}</strong>
+          <small>${hl ? `24h Vol ${escapeHtml(fmtUsd(hl.volume24hUsd, true))}` : '—'}</small>
+        </div>
+        <div class="deep-kpi">
+          <span>L2 BOOK SPREAD</span>
+          <strong>${ob.available ? `${escapeHtml(String(ob.spreadBps))} bps` : '—'}</strong>
+          <small>${ob.available ? `${escapeHtml(ob.imbalanceSignal)} (${escapeHtml(String(ob.imbalance50bps))})` : 'No L2 book'}</small>
+        </div>
+        <div class="deep-kpi">
+          <span>DEPTH ±50 BPS</span>
+          <strong>${ob.available ? escapeHtml(fmtUsd((ob.depthUsd?.bid50bps || 0) + (ob.depthUsd?.ask50bps || 0), true)) : '—'}</strong>
+          <small>${ob.available ? `B ${escapeHtml(fmtUsd(ob.depthUsd?.bid50bps, true))} · A ${escapeHtml(fmtUsd(ob.depthUsd?.ask50bps, true))}` : '—'}</small>
+        </div>
+        <div class="deep-kpi">
+          <span>24H REALIZED VOL</span>
+          <strong>${vol.available ? escapeHtml(fmtPct(vol.realizedVolAprPct)) : '—'}</strong>
+          <small>${vol.available ? `Rng ${escapeHtml(fmtPct(vol.rangePct))} · VWAP ${escapeHtml(fmtUsd(vol.vwapPx))}` : cgD ? `CG OI ${escapeHtml(fmtUsd(cgD.openInterestUsd, true))}` : '—'}</small>
+        </div>
+      </div>
+
+      ${bestArb ? `
+        <div class="deep-card ${bestArb.actionable ? 'deep-card-ok' : ''} mono">
+          <div class="deep-card-head">DEX / CEX / HYPERLIQUID SPATIAL ARB · ${escapeHtml(bestArb.verdict)}</div>
+          <div style="font-size:11px;line-height:1.55;">
+            Buy <strong>${escapeHtml(bestArb.buyVenue)}</strong> (${escapeHtml(fmtUsd(bestArb.buyPriceUsd))}) → Sell <strong>${escapeHtml(bestArb.sellVenue)}</strong> (${escapeHtml(fmtUsd(bestArb.sellPriceUsd))})<br/>
+            Gross <strong>+${escapeHtml(String(bestArb.grossSpreadBps))} bps</strong> · Friction ${escapeHtml(String(bestArb.totalFrictionBps))} bps →
+            <strong style="color:${bestArb.actionable ? 'var(--forest)' : 'var(--vermilion)'};">Net ${bestArb.netEdgeBps >= 0 ? '+' : ''}${escapeHtml(String(bestArb.netEdgeBps))} bps (${escapeHtml(fmtUsd(bestArb.estimatedNetProfitUsd))} on ${escapeHtml(fmtUsd(bestArb.orderSizeUsd, true))})</strong>
+          </div>
+        </div>
+      ` : ''}
+
+      ${fa ? `
+        <div class="deep-card ${fa.actionable ? 'deep-card-ok' : ''} mono">
+          <div class="deep-card-head">3-VENUE FUNDING CARRY ARB (HYPERLIQUID × BINANCE × BYBIT)</div>
+          <div style="font-size:11px;line-height:1.55;">
+            Long <strong>${escapeHtml(formatVenueLabel(fa.longVenue))}</strong> (${escapeHtml(fmtPct(fa.longAprPct, true))}) / Short <strong>${escapeHtml(formatVenueLabel(fa.shortVenue))}</strong> (${escapeHtml(fmtPct(fa.shortAprPct, true))})<br/>
+            Spread <strong>${escapeHtml(fmtPct(fa.spreadAprPct, true))} APR</strong> · Breakeven <strong>${escapeHtml(String(fa.breakevenHours ?? '—'))}h</strong> · Est. 7d Net <strong>${escapeHtml(fmtUsd(fa.projected7dNetUsd))}</strong>
+          </div>
+        </div>
+      ` : ''}
+
+      ${cc ? `
+        <div class="deep-card mono">
+          <div class="deep-card-head">SPOT ↔ PERP CASH-AND-CARRY (${escapeHtml(cc.strategy)})</div>
+          <div style="font-size:11px;line-height:1.55;">
+            Entry basis <strong>${escapeHtml(String(cc.entryBasisBps))} bps</strong> · Funding <strong>${escapeHtml(fmtPct(cc.fundingAprPct, true))} APR</strong> · Friction ${escapeHtml(String(cc.roundTripFrictionBps))} bps · Breakeven <strong>${cc.breakevenHoldDays != null ? `${escapeHtml(String(cc.breakevenHoldDays))}d` : '—'}</strong> · Est. 30d Net <strong>${escapeHtml(fmtUsd(cc.projected30dNetUsd))}</strong>
+          </div>
+        </div>
+      ` : ''}
+
+      ${slipRows ? `
+        <div class="deep-card">
+          <div class="deep-card-head mono">HYPERLIQUID 20-LEVEL CLOB SLIPPAGE LADDER</div>
+          <table class="intel-table mono" style="font-size:11px;">
+            <thead><tr><th>CLIP SIZE</th><th class="num">BUY IMPACT</th><th class="num">SELL IMPACT</th></tr></thead>
+            <tbody>${slipRows}</tbody>
+          </table>
+        </div>
+      ` : ''}
+
+      ${rwaVenueRows ? `
+        <div class="deep-card">
+          <div class="deep-card-head mono">COINGECKO MULTI-VENUE CEX / DEX RWA LIQUIDITY (${venues.length} VENUES)</div>
+          <table class="intel-table mono" style="font-size:11px;">
+            <thead><tr><th>VENUE / PAIR</th><th class="num">PRICE</th><th class="num">24H VOL</th><th class="num">SPREAD</th></tr></thead>
+            <tbody>${rwaVenueRows}</tbody>
+          </table>
+        </div>
+      ` : ''}
+    `;
+  } catch (err) {
+    bodyEl.innerHTML = `<div class="inline-alert-error mono">Failed to load deep dossier for ${escapeHtml(cleanSym)}: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function loadRwaDesk({ force = false } = {}) {
+  if (!els.rwaStocksTbody) return;
+  if (!state.rwaBoardData || force) {
+    if (els.refreshRwaDeskBtn) els.refreshRwaDeskBtn.disabled = true;
+    try {
+      state.rwaBoardData = await apiJson('/api/rwa-perp?assetType=stock&limit=20');
+    } catch (err) {
+      els.rwaStocksTbody.innerHTML = `<tr><td colspan="7" class="table-empty">Failed to load RWA board: ${escapeHtml(err.message)}</td></tr>`;
+      return;
+    } finally {
+      if (els.refreshRwaDeskBtn) els.refreshRwaDeskBtn.disabled = false;
+    }
+  }
+
+  const board = state.rwaBoardData || {};
+  const stocks = Array.isArray(board.rwaStocks) ? board.rwaStocks : [];
+  const counts = board.counts || {};
+  if (els.rwaDeskMeta) {
+    els.rwaDeskMeta.textContent = `${counts.coingeckoRwas ?? stocks.length} CoinGecko RWAs · ${counts.hyperliquidHip3TotalPerps ?? '—'} Hyperliquid HIP-3 Perps (xyz/flx/vntl/hyna/km) · $0 x402 cost`;
+  }
+
+  if (stocks.length === 0) {
+    els.rwaStocksTbody.innerHTML = '<tr><td colspan="7" class="table-empty">No tokenized stocks available.</td></tr>';
+    return;
+  }
+
+  els.rwaStocksTbody.innerHTML = stocks
+    .map((s) => {
+      const hl = s.hyperliquid;
+      const solSym = `${s.symbol}x`;
+      const diff = s.rwaVsHlOracleDiffPct;
+      const diffStr = diff != null ? fmtPct(diff, true) : '—';
+      const diffColor = diff != null && Math.abs(diff) >= 1 ? 'var(--ochre)' : 'var(--forest)';
+      return `
+        <tr data-rwa-row="${escapeHtml(solSym)}">
+          <td>
+            <div class="intel-asset-cell">
+              <span class="intel-asset-sym">${escapeHtml(s.symbol)} <span class="intel-pill">${escapeHtml(solSym)}</span></span>
+              <span class="intel-asset-sub">${escapeHtml(s.name)}</span>
+            </div>
+          </td>
+          <td class="num"><strong>${escapeHtml(fmtUsd(s.referencePriceUsd))}</strong></td>
+          <td class="num">
+            ${hl ? `<strong>${escapeHtml(fmtUsd(hl.oraclePx))}</strong><div class="intel-asset-sub">${escapeHtml(hl.market)}</div>` : '<span style="color:var(--ink-muted);">—</span>'}
+          </td>
+          <td class="num" style="color:${Math.abs(hl?.fundingAprPct ?? 0) >= 50 ? 'var(--vermilion)' : 'var(--ink)'};font-weight:700;">
+            ${hl ? escapeHtml(fmtPct(hl.fundingAprPct, true)) : '—'}
+          </td>
+          <td class="num">${hl ? escapeHtml(fmtUsd(hl.openInterestUsd, true)) : escapeHtml(fmtUsd(s.marketCapUsd, true))}</td>
+          <td class="num" style="color:${diffColor};font-weight:700;">${escapeHtml(diffStr)}</td>
+          <td class="num">
+            <div class="intel-actions">
+              <button type="button" class="btn btn-mini mono" data-rwa-inspect="${escapeHtml(solSym)}">L2</button>
+              <button type="button" class="btn btn-mini btn-cobalt mono" data-rwa-solana-audit="${escapeHtml(solSym)}">AUDIT</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  if (!state.selectedRwaSymbol && stocks[0]) {
+    loadDeepAssetIntoInspector(`${stocks[0].symbol}x`, 'rwa');
+  }
+}
+
+function renderPerpsSubtabTable() {
+  if (!els.perpsTableHost) return;
+  const scan = state.perpScannerData || {};
+  const board = state.rwaBoardData || {};
+  const tab = state.activePerpSubtab || 'arb';
+
+  if (tab === 'arb') {
+    const arbs = Array.isArray(scan.crossVenueArbOpportunities) ? scan.crossVenueArbOpportunities : [];
+    const rows = arbs
       .map((a) => {
-        const edgeVal =
+        const edgeText =
           a.netEdgeBps != null
-            ? `${a.netEdgeBps >= 0 ? '+' : ''}${a.netEdgeBps} bps net`
+            ? `${a.netEdgeBps >= 0 ? '+' : ''}${a.netEdgeBps} bps`
             : `${a.projected7dCarryBps >= 0 ? '+' : ''}${a.projected7dCarryBps} bps (7d)`;
-        const edgeColor = a.actionable ? 'var(--forest)' : 'var(--ink-muted)';
+        const subText =
+          a.breakevenHours != null
+            ? `${a.breakevenHours}h BE · ${fmtPct(a.spreadAprPct, true)}`
+            : `${a.grossSpreadBps ?? '—'} gr · ${a.estimatedFrictionBps ?? '—'} fee`;
         return `
           <tr>
-            <td><strong>${escapeHtml(a.symbol)}</strong><div style="font-size:9px;color:var(--cobalt);">${escapeHtml(a.type)}</div></td>
-            <td><div style="font-size:9.5px;">BUY ${escapeHtml(a.buyVenue)}</div><div style="font-size:9.5px;color:var(--ink-muted);">SELL ${escapeHtml(a.sellVenue)}</div></td>
-            <td class="num" style="color:${edgeColor};font-weight:700;">${escapeHtml(edgeVal)}</td>
-            <td class="num">${a.breakevenHours != null ? `${escapeHtml(String(a.breakevenHours))}h BE` : `${escapeHtml(String(a.grossSpreadBps ?? '—'))} bps gr`}</td>
-            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(a.symbol)}">DEEP L2</button></td>
+            <td>
+              <div class="intel-asset-cell">
+                <span class="intel-asset-sym">${escapeHtml(a.symbol)}</span>
+                ${formatArbTypePill(a.type)}
+              </div>
+            </td>
+            <td>
+              <div class="intel-legs">
+                <span><strong>L</strong> ${escapeHtml(formatVenueLabel(a.buyVenue))}</span>
+                <span style="color:var(--ink-muted);"><strong>S</strong> ${escapeHtml(formatVenueLabel(a.sellVenue))}</span>
+              </div>
+            </td>
+            <td class="num" style="color:${a.actionable ? 'var(--forest)' : 'var(--ink-muted)'};font-weight:700;">${escapeHtml(edgeText)}</td>
+            <td class="num"><span style="font-size:10px;color:var(--ink-muted);">${escapeHtml(subText)}</span></td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-perp-inspect="${escapeHtml(a.symbol)}">L2</button></td>
           </tr>
         `;
       })
       .join('');
+    els.perpsTableHost.innerHTML = `
+      <table class="intel-table mono">
+        <thead><tr><th>ASSET</th><th>LEGS</th><th class="num">NET EDGE</th><th class="num">BE / GROSS</th><th class="num">L2</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="5" class="table-empty">No cross-venue arbitrage signals right now.</td></tr>'}</tbody>
+      </table>
+    `;
+    return;
+  }
 
-    const fundArbRows = fundArbs
-      .slice(0, 8)
+  if (tab === 'funding3') {
+    const list = Array.isArray(scan.topFundingArbSpreads) ? scan.topFundingArbSpreads : [];
+    const rows = list
       .map(
         (f) => `
           <tr>
-            <td><strong>${escapeHtml(f.coin)}</strong></td>
+            <td>
+              <div class="intel-asset-cell">
+                <span class="intel-asset-sym">${escapeHtml(f.coin)}</span>
+                <span class="intel-asset-sub">OI ${escapeHtml(fmtUsd(f.hlOiUsd, true))}</span>
+              </div>
+            </td>
             <td class="num">${f.hlAprPct != null ? escapeHtml(fmtPct(f.hlAprPct, true)) : '—'}</td>
             <td class="num">${f.binanceAprPct != null ? escapeHtml(fmtPct(f.binanceAprPct, true)) : '—'}</td>
             <td class="num">${f.bybitAprPct != null ? escapeHtml(fmtPct(f.bybitAprPct, true)) : '—'}</td>
             <td class="num" style="color:var(--forest);font-weight:700;">${escapeHtml(fmtPct(f.maxVenueSpreadAprPct, true))}</td>
-            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(f.coin)}">DEEP L2</button></td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-perp-inspect="${escapeHtml(f.coin)}">DEEP L2</button></td>
           </tr>
         `,
       )
       .join('');
+    els.perpsTableHost.innerHTML = `
+      <table class="intel-table mono">
+        <thead><tr><th>COIN</th><th class="num">HYPERLIQUID</th><th class="num">BINANCE</th><th class="num">BYBIT</th><th class="num">MAX SPREAD</th><th class="num">INSPECT</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" class="table-empty">No 3-venue funding data available.</td></tr>'}</tbody>
+      </table>
+    `;
+    return;
+  }
 
-    const stockRows = stocks
-      .map((s) => {
-        const hl = s.hyperliquid;
-        const solTicker = `${s.symbol}x`;
-        return `
-          <tr>
-            <td><strong>${escapeHtml(s.symbol)}</strong><div style="font-size:9.5px;color:var(--ink-muted);">${escapeHtml(s.name)}</div></td>
-            <td class="num">${escapeHtml(fmtUsd(s.referencePriceUsd))}</td>
-            <td class="num">${hl ? `${escapeHtml(fmtUsd(hl.oraclePx))}<div style="font-size:9px;color:var(--cobalt);">${escapeHtml(hl.market)}</div>` : '—'}</td>
-            <td class="num">${hl ? escapeHtml(fmtPct(hl.fundingAprPct, true)) : '—'}</td>
-            <td class="num">
-              <button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(hl ? hl.market : solTicker)}">DEEP L2</button>
-              <button type="button" class="btn btn-mini mono" data-rwa-audit="${escapeHtml(solTicker)}">AUDIT</button>
-            </td>
-          </tr>
-        `;
-      })
-      .join('');
-
-    const preIpoRows = preIpo
-      .slice(0, 10)
-      .map(
-        (m) => `
-          <tr>
-            <td><strong>${escapeHtml(m.market)}</strong><div style="font-size:9px;color:var(--cobalt);">HIP-3 ${escapeHtml(m.dex.toUpperCase())}</div></td>
-            <td class="num">${escapeHtml(fmtUsd(m.oraclePx))}</td>
-            <td class="num">${escapeHtml(fmtPct(m.basisPct, true))}</td>
-            <td class="num">${escapeHtml(fmtPct(m.fundingAprPct, true))}</td>
-            <td class="num">${escapeHtml(fmtUsd(m.openInterestUsd, true))}</td>
-            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(m.market)}">DEEP L2</button></td>
-          </tr>
-        `,
-      )
-      .join('');
-
-    const squeezeRows = squeezes
-      .slice(0, 6)
+  if (tab === 'squeezes') {
+    const list = Array.isArray(scan.extremeFundingSqueezes) ? scan.extremeFundingSqueezes : [];
+    const rows = list
       .map(
         (q) => `
           <tr>
-            <td><strong>${escapeHtml(q.market)}</strong></td>
+            <td>
+              <div class="intel-asset-cell">
+                <span class="intel-asset-sym">${escapeHtml(q.market)}</span>
+                <span class="intel-pill ${q.fundingAprPct < 0 ? 'intel-pill-red' : 'intel-pill-warn'}">${q.fundingAprPct < 0 ? 'SHORTS PAY' : 'LONGS PAY'}</span>
+              </div>
+            </td>
             <td class="num">${escapeHtml(fmtUsd(q.oraclePx))}</td>
             <td class="num" style="color:${Math.abs(q.fundingAprPct) >= 50 ? 'var(--vermilion)' : 'var(--ink)'};font-weight:700;">${escapeHtml(fmtPct(q.fundingAprPct, true))}</td>
             <td class="num">${escapeHtml(fmtPct(q.basisPct, true))}</td>
             <td class="num">${escapeHtml(fmtUsd(q.openInterestUsd, true))}</td>
-            <td class="num"><button type="button" class="btn btn-mini mono" data-deep-sym="${escapeHtml(q.market)}">DEEP L2</button></td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-perp-inspect="${escapeHtml(q.market)}">DEEP L2</button></td>
           </tr>
         `,
       )
       .join('');
-
-    els.drawerContent.innerHTML = `
-      <div style="margin-bottom:10px;padding:8px 10px;border:1.5px solid var(--cobalt);background:var(--cobalt-soft);" class="mono">
-        <div style="font-size:9.5px;font-weight:700;letter-spacing:0.08em;color:var(--cobalt);margin-bottom:3px;">
-          CROSS-VENUE AGENT INTELLIGENCE (0 x402 COST · 15 MCP TOOLS)
-        </div>
-        <div style="font-size:10.5px;">
-          CG RWAs: <strong>${escapeHtml(String(counts.coingeckoRwas ?? stocks.length))}</strong> ·
-          HL Main: <strong>${escapeHtml(String(counts.hyperliquidMainPerps ?? '—'))}</strong> ·
-          HL HIP-3 (xyz/flx/vntl/hyna/km): <strong>${escapeHtml(String(counts.hyperliquidHip3Perps ?? counts.hyperliquidHip3TotalPerps ?? '—'))}</strong> ·
-          3-Venue Funding: <strong>${escapeHtml(String(counts.predictedFundingAssets ?? '—'))}</strong>
-        </div>
-      </div>
-
-      <div data-deep-panel class="hidden" style="margin-bottom:12px;"></div>
-
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
-        <button type="button" class="btn btn-mini btn-cobalt mono" data-rwa-tab="arb">ARB &amp; FUNDING RADAR</button>
-        <button type="button" class="btn btn-mini mono" data-rwa-tab="stocks">RWA STOCKS × HIP-3</button>
-        <button type="button" class="btn btn-mini mono" data-rwa-tab="preipo">PRE-IPO &amp; MACRO (VNTL/KM)</button>
-      </div>
-
-      <div data-tab-pane="arb">
-        <div class="proof-k mono" style="margin-bottom:5px;">CROSS-VENUE ARBITRAGE RADAR (FEE &amp; FRICTION ADJUSTED)</div>
-        <div style="overflow-x:auto;margin-bottom:12px;">
-          <table class="tape-table mono" style="font-size:10px;">
-            <thead><tr><th>ASSET / TYPE</th><th>LEGS</th><th class="num">NET EDGE</th><th class="num">GROSS / BE</th><th class="num">L2</th></tr></thead>
-            <tbody>${arbRows || '<tr><td colspan="5" class="table-empty">No cross-venue spreads found</td></tr>'}</tbody>
-          </table>
-        </div>
-
-        <div class="proof-k mono" style="margin-bottom:5px;">3-VENUE PREDICTED FUNDING ARB (HYPERLIQUID × BINANCE × BYBIT)</div>
-        <div style="overflow-x:auto;margin-bottom:12px;">
-          <table class="tape-table mono" style="font-size:10px;">
-            <thead><tr><th>COIN</th><th class="num">HL APR</th><th class="num">BINANCE</th><th class="num">BYBIT</th><th class="num">SPREAD</th><th class="num">L2</th></tr></thead>
-            <tbody>${fundArbRows || '<tr><td colspan="6" class="table-empty">No funding spreads available</td></tr>'}</tbody>
-          </table>
-        </div>
-
-        <div class="proof-k mono" style="margin-bottom:5px;">EXTREME FUNDING SQUEEZES (ALL ~460+ HL MARKETS)</div>
-        <div style="overflow-x:auto;">
-          <table class="tape-table mono" style="font-size:10px;">
-            <thead><tr><th>MARKET</th><th class="num">ORACLE</th><th class="num">FUND APR</th><th class="num">BASIS</th><th class="num">HL OI</th><th class="num">L2</th></tr></thead>
-            <tbody>${squeezeRows || '<tr><td colspan="6" class="table-empty">No squeeze alerts</td></tr>'}</tbody>
-          </table>
-        </div>
-      </div>
-
-      <div data-tab-pane="stocks" class="hidden">
-        <div class="proof-k mono" style="margin-bottom:5px;">TOKENIZED STOCKS (COINGECKO RWA × HYPERLIQUID HIP-3)</div>
-        <div style="overflow-x:auto;">
-          <table class="tape-table mono" style="font-size:10px;">
-            <thead><tr><th>EQUITY</th><th class="num">CG RWA</th><th class="num">HL HIP-3</th><th class="num">HL APR</th><th class="num">ACTIONS</th></tr></thead>
-            <tbody>${stockRows || '<tr><td colspan="5" class="table-empty">No RWA rows available</td></tr>'}</tbody>
-          </table>
-        </div>
-      </div>
-
-      <div data-tab-pane="preipo" class="hidden">
-        <div class="proof-k mono" style="margin-bottom:5px;">HIP-3 PRE-IPO (VENTUALS: OPENAI, ANTHROPIC, SPACEX) &amp; MACRO (KINETIQ: US500, USBOND)</div>
-        <div style="overflow-x:auto;">
-          <table class="tape-table mono" style="font-size:10px;">
-            <thead><tr><th>MARKET</th><th class="num">ORACLE</th><th class="num">BASIS</th><th class="num">FUND APR</th><th class="num">HL OI</th><th class="num">L2</th></tr></thead>
-            <tbody>${preIpoRows || '<tr><td colspan="6" class="table-empty">No HIP-3 pre-IPO/macro markets</td></tr>'}</tbody>
-          </table>
-        </div>
-      </div>
+    els.perpsTableHost.innerHTML = `
+      <table class="intel-table mono">
+        <thead><tr><th>MARKET</th><th class="num">ORACLE</th><th class="num">FUNDING APR</th><th class="num">BASIS</th><th class="num">HL OI</th><th class="num">INSPECT</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" class="table-empty">No extreme funding squeezes detected.</td></tr>'}</tbody>
+      </table>
     `;
+    return;
+  }
 
-    const deepPanel = els.drawerContent.querySelector('[data-deep-panel]');
+  if (tab === 'preipo') {
+    const list = Array.isArray(scan.hip3PreIpoAndMacro) ? scan.hip3PreIpoAndMacro : [];
+    const rows = list
+      .map(
+        (m) => `
+          <tr>
+            <td>
+              <div class="intel-asset-cell">
+                <span class="intel-asset-sym">${escapeHtml(m.market)}</span>
+                <span class="intel-pill">HIP-3 ${escapeHtml(m.dex.toUpperCase())}</span>
+              </div>
+            </td>
+            <td class="num">${escapeHtml(fmtUsd(m.oraclePx))}</td>
+            <td class="num">${escapeHtml(fmtPct(m.basisPct, true))}</td>
+            <td class="num">${escapeHtml(fmtPct(m.fundingAprPct, true))}</td>
+            <td class="num">${escapeHtml(fmtUsd(m.openInterestUsd, true))}</td>
+            <td class="num"><button type="button" class="btn btn-mini mono" data-perp-inspect="${escapeHtml(m.market)}">DEEP L2</button></td>
+          </tr>
+        `,
+      )
+      .join('');
+    els.perpsTableHost.innerHTML = `
+      <table class="intel-table mono">
+        <thead><tr><th>PRE-IPO / MACRO</th><th class="num">ORACLE</th><th class="num">BASIS</th><th class="num">FUNDING APR</th><th class="num">HL OI</th><th class="num">INSPECT</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="6" class="table-empty">No HIP-3 pre-IPO/macro markets active.</td></tr>'}</tbody>
+      </table>
+    `;
+    return;
+  }
 
-    async function loadDeepPanel(sym) {
-      if (!deepPanel) return;
-      deepPanel.classList.remove('hidden');
-      deepPanel.innerHTML = `<div class="mono" style="padding:8px 10px;border:1.5px solid var(--ink);background:var(--paper-alt);font-size:10.5px;">Fetching live Hyperliquid L2 book, 7d funding history, 24h vol &amp; DEX/CEX/HL arbitrage for <strong>${escapeHtml(sym)}</strong>…</div>`;
-      try {
-        const d = await apiJson(`/api/rwa-perp/deep?symbol=${encodeURIComponent(sym)}`);
-        const ob = d.orderbook || {};
-        const fh = d.fundingHistory || {};
-        const vol = d.volatility24h || {};
-        const arb = d.arbitrage || {};
-        const bestArb = arb.bestSpatialOpportunity;
-        const cc = arb.cashAndCarry;
-        const fa = arb.fundingArb;
+  // topoi
+  const list = Array.isArray(board.topHyperliquidPerps) ? board.topHyperliquidPerps : [];
+  const rows = list
+    .map(
+      (p) => `
+        <tr>
+          <td><strong>${escapeHtml(p.market)}</strong></td>
+          <td class="num">${escapeHtml(fmtUsd(p.oraclePx))}</td>
+          <td class="num">${escapeHtml(fmtPct(p.basisPct, true))}</td>
+          <td class="num">${escapeHtml(fmtPct(p.fundingAprPct, true))}</td>
+          <td class="num"><strong>${escapeHtml(fmtUsd(p.openInterestUsd, true))}</strong></td>
+          <td class="num">${escapeHtml(fmtUsd(p.volume24hUsd, true))}</td>
+          <td class="num"><button type="button" class="btn btn-mini mono" data-perp-inspect="${escapeHtml(p.market)}">DEEP L2</button></td>
+        </tr>
+      `,
+    )
+    .join('');
+  els.perpsTableHost.innerHTML = `
+    <table class="intel-table mono">
+      <thead><tr><th>PERP</th><th class="num">ORACLE</th><th class="num">BASIS</th><th class="num">FUND APR</th><th class="num">HL OI</th><th class="num">24H VOL</th><th class="num">INSPECT</th></tr></thead>
+      <tbody>${rows || '<tr><td colspan="7" class="table-empty">No Hyperliquid perps loaded.</td></tr>'}</tbody>
+    </table>
+  `;
+}
 
-        const slipRows = (ob.slippageLadder || [])
-          .map(
-            (r) =>
-              `<tr><td>${escapeHtml(fmtUsd(r.orderSizeUsd, true))}</td><td class="num">${escapeHtml(String(r.buyImpactBps))} bps${r.buyFullyFilled ? '' : ' (part)'}</td><td class="num">${escapeHtml(String(r.sellImpactBps))} bps${r.sellFullyFilled ? '' : ' (part)'}</td></tr>`,
-          )
-          .join('');
-
-        deepPanel.innerHTML = `
-          <div style="padding:10px;border:1.5px solid var(--ink);background:var(--paper);" class="mono">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-              <strong style="font-size:11px;color:var(--cobalt);">DEEP MICROSTRUCTURE &amp; ARB · ${escapeHtml(d.hyperliquid?.market || d.underlyingSymbol || sym)}</strong>
-              <button type="button" class="btn btn-mini mono" data-close-deep>CLOSE</button>
-            </div>
-            <div style="font-size:10px;margin-bottom:6px;line-height:1.5;">
-              ${ob.available ? `L2 Spread: <strong>${escapeHtml(String(ob.spreadBps))} bps</strong> · Imbalance ±50bps: <strong>${escapeHtml(ob.imbalanceSignal)} (${escapeHtml(String(ob.imbalance50bps))})</strong> · Depth ±50bps: <strong>${escapeHtml(fmtUsd(ob.depthUsd?.bid50bps, true))}</strong> bid / <strong>${escapeHtml(fmtUsd(ob.depthUsd?.ask50bps, true))}</strong> ask<br/>` : ''}
-              ${fh.available ? `Funding Regime (${escapeHtml(String(fh.samples))}h): <strong>${escapeHtml(fh.regime)}</strong> · 24h Avg <strong>${escapeHtml(fmtPct(fh.avg24hAprPct, true))}</strong> · Period Avg <strong>${escapeHtml(fmtPct(fh.avgPeriodAprPct, true))}</strong> · Carry <strong>${escapeHtml(fmtPct(fh.cumulativePeriodCarryPct, true))}</strong><br/>` : ''}
-              ${vol.available ? `24h Realized Vol: <strong>${escapeHtml(fmtPct(vol.realizedVolAprPct))}</strong> · Range <strong>${escapeHtml(fmtPct(vol.rangePct))}</strong> · VWAP <strong>${escapeHtml(fmtUsd(vol.vwapPx))}</strong>` : ''}
-            </div>
-            ${bestArb ? `<div style="padding:6px 8px;margin-bottom:6px;border:1px solid ${bestArb.actionable ? 'var(--forest)' : 'var(--rule-strong)'};background:${bestArb.actionable ? 'var(--forest-soft)' : 'var(--paper-alt)'};font-size:10px;">
-              <strong>SPATIAL ARB (${escapeHtml(bestArb.verdict)}):</strong> Buy ${escapeHtml(bestArb.buyVenue)} (${escapeHtml(fmtUsd(bestArb.buyPriceUsd))}) → Sell ${escapeHtml(bestArb.sellVenue)} (${escapeHtml(fmtUsd(bestArb.sellPriceUsd))}) · Gross <strong>+${escapeHtml(String(bestArb.grossSpreadBps))} bps</strong> · Friction ${escapeHtml(String(bestArb.totalFrictionBps))} bps · Net <strong>${bestArb.netEdgeBps >= 0 ? '+' : ''}${escapeHtml(String(bestArb.netEdgeBps))} bps</strong> (${escapeHtml(fmtUsd(bestArb.estimatedNetProfitUsd))} on ${escapeHtml(fmtUsd(bestArb.orderSizeUsd, true))})
-            </div>` : ''}
-            ${cc ? `<div style="font-size:10px;margin-bottom:5px;"><strong>CASH-AND-CARRY (${escapeHtml(cc.strategy)}):</strong> Entry basis ${escapeHtml(String(cc.entryBasisBps))} bps · Funding ${escapeHtml(fmtPct(cc.fundingAprPct, true))} APR · Breakeven ${cc.breakevenHoldDays != null ? `${escapeHtml(String(cc.breakevenHoldDays))}d` : '—'} · Est. 30d Net <strong>${escapeHtml(fmtUsd(cc.projected30dNetUsd))}</strong></div>` : ''}
-            ${fa ? `<div style="font-size:10px;margin-bottom:6px;"><strong>3-VENUE FUNDING ARB:</strong> Long ${escapeHtml(fa.longVenue)} (${escapeHtml(fmtPct(fa.longAprPct, true))}) / Short ${escapeHtml(fa.shortVenue)} (${escapeHtml(fmtPct(fa.shortAprPct, true))}) · Spread <strong>${escapeHtml(fmtPct(fa.spreadAprPct, true))}</strong> · Breakeven ${escapeHtml(String(fa.breakevenHours ?? '—'))}h · 7d Net <strong>${escapeHtml(fmtUsd(fa.projected7dNetUsd))}</strong></div>` : ''}
-            ${slipRows ? `<table class="tape-table mono" style="font-size:9.5px;"><thead><tr><th>HL L2 CLIP</th><th class="num">BUY IMPACT</th><th class="num">SELL IMPACT</th></tr></thead><tbody>${slipRows}</tbody></table>` : ''}
-          </div>
-        `;
-        deepPanel.querySelector('[data-close-deep]')?.addEventListener('click', () => {
-          deepPanel.classList.add('hidden');
-        });
-      } catch (err) {
-        deepPanel.innerHTML = `<div class="inline-alert-error mono">Deep lookup failed: ${escapeHtml(err.message)}</div>`;
-      }
+async function loadPerpsDesk({ force = false } = {}) {
+  if (!els.perpsTableHost) return;
+  if (!state.perpScannerData || !state.rwaBoardData || force) {
+    if (els.refreshPerpsDeskBtn) els.refreshPerpsDeskBtn.disabled = true;
+    try {
+      const [scan, board] = await Promise.all([
+        apiJson('/api/rwa-perp/scanner?limit=15'),
+        apiJson('/api/rwa-perp?assetType=stock&limit=15'),
+      ]);
+      state.perpScannerData = scan;
+      state.rwaBoardData = board;
+    } catch (err) {
+      els.perpsTableHost.innerHTML = `<div class="inline-alert-error mono">Failed to load Perps radar: ${escapeHtml(err.message)}</div>`;
+      return;
+    } finally {
+      if (els.refreshPerpsDeskBtn) els.refreshPerpsDeskBtn.disabled = false;
     }
+  }
 
-    const tabBtns = els.drawerContent.querySelectorAll('[data-rwa-tab]');
-    const tabPanes = els.drawerContent.querySelectorAll('[data-tab-pane]');
-    tabBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = btn.getAttribute('data-rwa-tab');
-        tabBtns.forEach((b) => b.classList.toggle('btn-cobalt', b === btn));
-        tabPanes.forEach((p) => p.classList.toggle('hidden', p.getAttribute('data-tab-pane') !== target));
-      });
-    });
+  const c = state.perpScannerData?.counts || {};
+  if (els.perpsDeskMeta) {
+    els.perpsDeskMeta.textContent = `${c.hyperliquidMainPerps ?? '—'} HL Main · ${c.hyperliquidHip3Perps ?? '—'} HIP-3 (xyz/flx/vntl/hyna/km) · ${c.predictedFundingAssets ?? '—'} 3-Venue Funding · ${c.coingeckoDerivatives ?? '—'} CG Underlyings`;
+  }
+  renderPerpsSubtabTable();
+  if (!state.selectedPerpSymbol) {
+    loadDeepAssetIntoInspector('SOL', 'perps');
+  }
+}
 
-    els.drawerContent.querySelectorAll('[data-deep-sym]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sym = btn.getAttribute('data-deep-sym');
-        if (sym) loadDeepPanel(sym);
-      });
-    });
+function switchDeskTab(tab) {
+  const next = tab === 'rwa' || tab === 'perps' ? tab : 'spot';
+  const changed = state.activeDeskTab !== next;
+  state.activeDeskTab = next;
+  els.searchResultsBox.classList.add('hidden');
+  showAuditError('');
+  if (changed && els.queryInput) {
+    els.queryInput.value = '';
+  }
 
-    els.drawerContent.querySelectorAll('[data-rwa-audit]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sym = btn.getAttribute('data-rwa-audit');
-        if (!sym) return;
-        closeProvenanceDrawer();
-        els.queryInput.value = sym;
-        dispatchAudit({ mintOrQuery: sym });
-      });
-    });
-  } catch (err) {
-    els.drawerContent.innerHTML = `<div class="inline-alert-error mono">Failed to load RWA &amp; Hyperliquid board: ${escapeHtml(err.message)}</div>`;
+  document.querySelectorAll('[data-desk-tab]').forEach((btn) => {
+    const active = btn.dataset.deskTab === next;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+
+  if (els.clearingDeskMain) els.clearingDeskMain.classList.toggle('hidden', next !== 'spot');
+  if (els.rwaDeskSection) els.rwaDeskSection.classList.toggle('hidden', next !== 'rwa');
+  if (els.perpsDeskSection) els.perpsDeskSection.classList.toggle('hidden', next !== 'perps');
+
+  if (els.specimenBarSpot) els.specimenBarSpot.classList.toggle('hidden', next !== 'spot');
+  if (els.specimenBarRwa) els.specimenBarRwa.classList.toggle('hidden', next !== 'rwa');
+  if (els.specimenBarPerps) els.specimenBarPerps.classList.toggle('hidden', next !== 'perps');
+
+  if (next === 'spot') {
+    if (els.queryInputLabel) els.queryInputLabel.textContent = 'INSTRUMENT / MINT';
+    els.queryInput.placeholder = 'Type Solana mint, meme, or ticker (e.g. SOL, JUP, BONK, WIF)…';
+    if (els.runAuditBtnLabel) els.runAuditBtnLabel.textContent = 'STAMP AUDIT · $0.015';
+    if (els.deskModeMeta) els.deskModeMeta.textContent = '11-CHECK CLEARING · COINGECKO x402 + HELIUS + HYPERLIQUID';
+  } else if (next === 'rwa') {
+    if (els.queryInputLabel) els.queryInputLabel.textContent = 'RWA / TOKENIZED STOCK';
+    els.queryInput.placeholder = 'Search tokenized stock or RWA (e.g. NVDA, NVDAx, TSLA, AAPL, CRCL, MSTR)…';
+    if (els.runAuditBtnLabel) els.runAuditBtnLabel.textContent = 'INSPECT RWA · $0';
+    if (els.deskModeMeta) els.deskModeMeta.textContent = 'COINGECKO /rwas × HYPERLIQUID HIP-3 EQUITIES + DEX/CEX ARB';
+    loadRwaDesk();
+  } else {
+    if (els.queryInputLabel) els.queryInputLabel.textContent = 'PERP / HIP-3 MARKET';
+    els.queryInput.placeholder = 'Search ~465+ Hyperliquid perps (e.g. SOL, BTC, HYPE, APE, vntl:OPENAI, km:US500)…';
+    if (els.runAuditBtnLabel) els.runAuditBtnLabel.textContent = 'ANALYZE PERP · $0';
+    if (els.deskModeMeta) els.deskModeMeta.textContent = 'HYPERLIQUID L2 CLOB · 3-VENUE FUNDING · CROSS-VENUE ARB';
+    loadPerpsDesk();
   }
 }
 
@@ -2211,24 +2526,63 @@ function bindEvents() {
     syncChipActive('.slip-chip', 'slip', els.slippageInput.value);
   });
 
-  // Primary audit form submit
+  // 3-Tab Swiss Desk Switcher (Solana Spot/Memes · RWA Stocks · Perps & Arb)
+  document.querySelectorAll('[data-desk-tab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      switchDeskTab(btn.dataset.deskTab);
+    });
+  });
+
+  // Primary mode-aware form submit (Enter or CTA button generates for active tab!)
   els.auditForm.addEventListener('submit', (e) => {
     e.preventDefault();
     els.searchResultsBox.classList.add('hidden');
-    executeAudit({ mintOrQuery: els.queryInput.value });
+    const q = els.queryInput.value.trim();
+    if (!q) {
+      showAuditError(
+        state.activeDeskTab === 'rwa'
+          ? 'Type a tokenized stock or RWA ticker (e.g. NVDA, NVDAx, TSLA, AAPL).'
+          : state.activeDeskTab === 'perps'
+            ? 'Type a Hyperliquid perp ticker (e.g. SOL, BTC, HYPE, APE, vntl:OPENAI).'
+            : 'Enter a Solana mint/ticker or click one of the 3 calibration specimens.',
+      );
+      return;
+    }
+    if (state.activeDeskTab === 'rwa') {
+      loadDeepAssetIntoInspector(q, 'rwa');
+    } else if (state.activeDeskTab === 'perps') {
+      loadDeepAssetIntoInspector(q, 'perps');
+    } else {
+      executeAudit({ mintOrQuery: q });
+    }
   });
 
-  // Pool search button & dropdown selection
+  // Live typing autocomplete in the search bar + explicit FIND button
+  els.queryInput.addEventListener('input', () => scheduleLiveSearch());
+  els.queryInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') els.searchResultsBox.classList.add('hidden');
+  });
   els.searchPoolsBtn.addEventListener('click', () => runPoolSearch());
 
   els.searchResultsBox.addEventListener('click', (e) => {
     const item = e.target.closest('.search-item');
     if (!item) return;
-    const mint = item.dataset.mint || '';
-    const fixture = item.dataset.fixture || '';
-    els.queryInput.value = mint;
+    const kind = item.dataset.searchKind || 'spot';
     els.searchResultsBox.classList.add('hidden');
-    executeAudit({ mintOrQuery: mint, fixtureId: fixture });
+    if (kind === 'rwa') {
+      const sym = item.dataset.symbol || item.dataset.underlying || '';
+      els.queryInput.value = sym;
+      loadDeepAssetIntoInspector(sym, 'rwa');
+    } else if (kind === 'perp') {
+      const sym = item.dataset.symbol || item.dataset.underlying || '';
+      els.queryInput.value = sym;
+      loadDeepAssetIntoInspector(sym, 'perps');
+    } else {
+      const mint = item.dataset.mint || '';
+      const fixture = item.dataset.fixture || '';
+      els.queryInput.value = mint;
+      executeAudit({ mintOrQuery: mint, fixtureId: fixture });
+    }
   });
 
   document.addEventListener('click', (e) => {
@@ -2237,14 +2591,100 @@ function bindEvents() {
     }
   });
 
-  // 3 Quick-Demo Calibration Specimen buttons
-  document.querySelectorAll('.btn-specimen').forEach((btn) => {
+  // 3 Quick-Demo Calibration Specimen buttons (strictly [data-fixture])
+  document.querySelectorAll('[data-fixture]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const fixtureId = btn.dataset.fixture;
+      if (!fixtureId) return;
+      switchDeskTab('spot');
       els.queryInput.value = fixtureId;
       executeAudit({ fixtureId });
     });
   });
+
+  // Quick RWA Tokenized Stock buttons
+  document.querySelectorAll('[data-quick-rwa]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sym = btn.dataset.quickRwa;
+      if (!sym) return;
+      els.queryInput.value = sym;
+      loadDeepAssetIntoInspector(sym, 'rwa');
+    });
+  });
+
+  // Quick Perp buttons
+  document.querySelectorAll('[data-quick-perp]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sym = btn.dataset.quickPerp;
+      if (!sym) return;
+      els.queryInput.value = sym;
+      loadDeepAssetIntoInspector(sym, 'perps');
+    });
+  });
+
+  // RWA Desk table & sync handlers
+  if (els.refreshRwaDeskBtn) {
+    els.refreshRwaDeskBtn.addEventListener('click', () => loadRwaDesk({ force: true }));
+  }
+  if (els.rwaStocksTbody) {
+    els.rwaStocksTbody.addEventListener('click', (e) => {
+      const inspectBtn = e.target.closest('[data-rwa-inspect]');
+      if (inspectBtn) {
+        const sym = inspectBtn.getAttribute('data-rwa-inspect');
+        els.queryInput.value = sym;
+        loadDeepAssetIntoInspector(sym, 'rwa');
+        return;
+      }
+      const auditBtn = e.target.closest('[data-rwa-solana-audit]');
+      if (auditBtn) {
+        const sym = auditBtn.getAttribute('data-rwa-solana-audit');
+        switchDeskTab('spot');
+        els.queryInput.value = sym;
+        executeAudit({ mintOrQuery: sym });
+      }
+    });
+  }
+  if (els.rwaStampSolanaBtn) {
+    els.rwaStampSolanaBtn.addEventListener('click', () => {
+      const target = els.rwaStampSolanaBtn.dataset.auditTarget;
+      if (!target) return;
+      switchDeskTab('spot');
+      els.queryInput.value = target;
+      executeAudit({ mintOrQuery: target });
+    });
+  }
+
+  // Perps & Arb Terminal subtabs, table & sync handlers
+  document.querySelectorAll('[data-perp-subtab]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.activePerpSubtab = btn.dataset.perpSubtab || 'arb';
+      document.querySelectorAll('[data-perp-subtab]').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      renderPerpsSubtabTable();
+    });
+  });
+  if (els.refreshPerpsDeskBtn) {
+    els.refreshPerpsDeskBtn.addEventListener('click', () => loadPerpsDesk({ force: true }));
+  }
+  if (els.perpsTableHost) {
+    els.perpsTableHost.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-perp-inspect]');
+      if (!btn) return;
+      const sym = btn.getAttribute('data-perp-inspect');
+      els.queryInput.value = sym;
+      loadDeepAssetIntoInspector(sym, 'perps');
+    });
+  }
+  if (els.perpsStampSolanaBtn) {
+    els.perpsStampSolanaBtn.addEventListener('click', () => {
+      const target = els.perpsStampSolanaBtn.dataset.auditTarget;
+      if (!target) return;
+      switchDeskTab('spot');
+      els.queryInput.value = target;
+      executeAudit({ mintOrQuery: target });
+    });
+  }
 
   // Trending table 1-click Audit buttons (event delegation)
   els.trendingTbody.addEventListener('click', (e) => {
@@ -2360,17 +2800,6 @@ function bindEvents() {
   els.openAgentMcpBtn.addEventListener('click', () => {
     openAgentMcpDossier();
   });
-  if (els.auditRwaNvdaBtn) {
-    els.auditRwaNvdaBtn.addEventListener('click', () => {
-      els.queryInput.value = 'NVDAx';
-      dispatchAudit({ mintOrQuery: 'NVDAx' });
-    });
-  }
-  if (els.openRwaBoardBtn) {
-    els.openRwaBoardBtn.addEventListener('click', () => {
-      openRwaPerpBoardDossier();
-    });
-  }
 
   // Wire inspector clear button
   els.clearWireBtn.addEventListener('click', () => {

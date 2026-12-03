@@ -1582,9 +1582,10 @@ export class RwaPerpOracleClient {
 
     // 7. Cross-Venue Spatial & Cash-and-Carry Arbitrage Radar (CG RWA/CEX vs HL HIP-3 + Cross-HIP-3 DEXs)
     const crossVenueArbOpportunities = [];
-    // 7a. RWA vs Hyperliquid HIP-3 equity spreads (fee-adjusted)
+    // 7a. RWA vs Hyperliquid HIP-3 equity spreads (fee-adjusted, active OI only)
     for (const s of topRwaStocks) {
       if (!s.hyperliquid || !s.referencePriceUsd || !s.hyperliquid.markPx) continue;
+      if (safeNum(s.hyperliquid.openInterestUsd, 0) < 10_000) continue;
       const buyPx = Math.min(s.referencePriceUsd, s.hyperliquid.markPx);
       const sellPx = Math.max(s.referencePriceUsd, s.hyperliquid.markPx);
       const grossBps = roundTo(((sellPx - buyPx) / buyPx) * 10_000, 2);
@@ -1803,6 +1804,124 @@ export class RwaPerpOracleClient {
       rwaStocks: filteredRwas,
       topHyperliquidPerps,
       hip3PreIpoAndMacro,
+    };
+  }
+
+  /**
+   * Fast live autocomplete search across CoinGecko RWAs + ~465 Hyperliquid Perps
+   * (Main + HIP-3 xyz/flx/vntl/hyna/km) backed by 30s in-memory snapshots.
+   *
+   * @param {{ query: string, scope?: 'rwa' | 'perps' | 'all', limit?: number, offline?: boolean }} params
+   */
+  async searchMarkets({ query = '', scope = 'all', limit = 10, offline = false } = {}) {
+    const q = String(query || '').trim().toLowerCase();
+    const qClean = q.replace(/^\$/, '').replace(/(x|on)$/i, '');
+    const cap = Math.max(1, Math.min(25, Math.round(safeNum(limit, 10))));
+
+    if (offline) {
+      const items = [
+        {
+          kind: 'rwa',
+          symbol: 'NVDAx',
+          underlying: 'NVDA',
+          name: 'Nvidia (xStock · xyz:NVDA)',
+          market: 'xyz:NVDA',
+          dex: 'xyz',
+          priceUsd: 150.39,
+          fundingAprPct: 5.48,
+          openInterestUsd: 323_952_771,
+        },
+        {
+          kind: 'perp',
+          symbol: 'JUP',
+          underlying: 'JUP',
+          name: 'Jupiter Perp (Hyperliquid)',
+          market: 'JUP',
+          dex: 'main',
+          priceUsd: 0.8424,
+          fundingAprPct: 10.95,
+          openInterestUsd: 37_663_184,
+        },
+      ].filter((it) => {
+        if (scope === 'rwa' && it.kind !== 'rwa') return false;
+        if (scope === 'perps' && it.kind !== 'perp') return false;
+        if (!q) return true;
+        return `${it.symbol} ${it.underlying} ${it.name} ${it.market}`.toLowerCase().includes(q);
+      });
+      return { ok: true, scope, query: q, results: items.slice(0, cap) };
+    }
+
+    const { rwaRes, hlMainRes, hip3Res } = await this._fetchSnapshots({ includeAllHip3: true });
+    const rwaList = Array.isArray(rwaRes.data) ? rwaRes.data : [];
+    const hlMain = parseHyperliquidMetaAndCtxs(hlMainRes.data, 'main');
+    const allHip3 = [];
+    for (const [dexName, res] of Object.entries(hip3Res)) {
+      allHip3.push(...parseHyperliquidMetaAndCtxs(res?.data, dexName));
+    }
+
+    const hip3ByTicker = new Map();
+    for (const m of allHip3) {
+      const prev = hip3ByTicker.get(m.ticker);
+      if (!prev || m.openInterestUsd > prev.openInterestUsd) hip3ByTicker.set(m.ticker, m);
+    }
+
+    const results = [];
+
+    if (scope === 'rwa' || scope === 'all') {
+      for (const r of rwaList) {
+        const sym = String(r.symbol || '').toUpperCase();
+        const name = String(r.name || '');
+        const hl = hip3ByTicker.get(sym) || hip3ByTicker.get(SYMBOL_ALIASES[sym] || '') || null;
+        const hay = `${sym} ${sym}x ${name} ${r.id || ''} ${hl?.market || ''}`.toLowerCase();
+        if (q && !hay.includes(q) && (!qClean || !hay.includes(qClean))) continue;
+        const md = r.tokenized_market_data || {};
+        const exact = sym.toLowerCase() === q || sym.toLowerCase() === qClean;
+        results.push({
+          kind: 'rwa',
+          symbol: `${sym}x`,
+          underlying: sym,
+          name,
+          assetType: r.asset_type || 'stock',
+          market: hl?.market || sym,
+          dex: hl?.dex || 'rwa',
+          priceUsd: roundTo(safeNum(md.current_price, 0), 4),
+          fundingAprPct: hl?.fundingAprPct ?? null,
+          openInterestUsd: hl?.openInterestUsd ?? safeNum(md.market_cap, 0),
+          _score: (exact ? 1000 : 0) + (hl ? 100 : 0) + Math.log10(Math.max(10, safeNum(md.market_cap, 10))),
+        });
+      }
+    }
+
+    if (scope === 'perps' || scope === 'all') {
+      const allPerps = [...hlMain, ...allHip3];
+      for (const m of allPerps) {
+        const hay = `${m.market} ${m.ticker} ${m.dex}`.toLowerCase();
+        if (q && !hay.includes(q) && (!qClean || !hay.includes(qClean))) continue;
+        const exact = m.ticker.toLowerCase() === q || m.market.toLowerCase() === q || m.ticker.toLowerCase() === qClean;
+        results.push({
+          kind: 'perp',
+          symbol: m.market,
+          underlying: m.ticker,
+          name: m.isHip3Rwa ? `Hyperliquid HIP-3 (${m.dex.toUpperCase()})` : 'Hyperliquid Main Perp',
+          market: m.market,
+          dex: m.dex,
+          isHip3Rwa: m.isHip3Rwa,
+          priceUsd: m.oraclePx || m.markPx,
+          fundingAprPct: m.fundingAprPct,
+          basisPct: m.basisPct,
+          openInterestUsd: m.openInterestUsd,
+          volume24hUsd: m.volume24hUsd,
+          _score: (exact ? 1000 : 0) + (!m.isHip3Rwa ? 40 : 0) + Math.log10(Math.max(10, m.openInterestUsd + m.volume24hUsd)),
+        });
+      }
+    }
+
+    results.sort((a, b) => b._score - a._score);
+    return {
+      ok: true,
+      scope,
+      query: q,
+      results: results.slice(0, cap).map(({ _score, ...rest }) => rest),
     };
   }
 }
